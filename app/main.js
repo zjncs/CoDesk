@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog } = require("electron");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -6,7 +6,9 @@ const http = require("http");
 
 const BACKEND_PORT = 8895;
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
-const REPO_ROOT = path.resolve(__dirname, "..");
+const BACKEND_ROOT = app.isPackaged
+  ? path.join(process.resourcesPath, "backend")
+  : path.resolve(__dirname, "..");
 
 let petWin = null;
 let panelWin = null;
@@ -14,13 +16,27 @@ let tray = null;
 let backendProc = null;
 let panelVisible = false;
 
+function getDataDir() {
+  if (app.isPackaged) {
+    const dir = app.getPath("userData");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  const dir = path.join(BACKEND_ROOT, "output");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 function resolvePython() {
   if (process.env.CODESK_PYTHON && fs.existsSync(process.env.CODESK_PYTHON)) {
     return process.env.CODESK_PYTHON;
   }
+  const userDataDir = app.isPackaged ? app.getPath("userData") : BACKEND_ROOT;
   const candidates = [
-    path.join(REPO_ROOT, ".venv", "bin", "python"),
-    path.join(REPO_ROOT, ".venv", "bin", "python3"),
+    path.join(userDataDir, ".venv", "bin", "python"),
+    path.join(userDataDir, ".venv", "bin", "python3"),
+    path.join(BACKEND_ROOT, ".venv", "bin", "python"),
+    path.join(BACKEND_ROOT, ".venv", "bin", "python3"),
     "/opt/homebrew/bin/python3",
     "/usr/local/bin/python3",
     "/usr/bin/python3",
@@ -47,22 +63,64 @@ function checkHealth() {
 
 async function ensureBackendRunning() {
   if (await checkHealth()) {
-    return;
+    return true;
   }
   const py = resolvePython();
-  backendProc = spawn(py, ["run.py", "--serve", "--port", String(BACKEND_PORT), "--live-capture"], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      PYTHONPATH: path.join(REPO_ROOT, "src"),
-    },
-    stdio: "ignore",
+  const dataDir = getDataDir();
+  const runPy = path.join(BACKEND_ROOT, "run.py");
+  const logPath = path.join(dataDir, "backend.log");
+  let stderrTail = "";
+
+  backendProc = spawn(
+    py,
+    [
+      runPy,
+      "--serve",
+      "--port",
+      String(BACKEND_PORT),
+      "--mode",
+      "pixel_plus_ax",
+      "--live-capture",
+      "--data-dir",
+      dataDir,
+    ],
+    {
+      cwd: dataDir,
+      env: {
+        ...process.env,
+        PYTHONPATH: path.join(BACKEND_ROOT, "src"),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
+
+  const logStream = fs.createWriteStream(logPath, { flags: "a" });
+  backendProc.stdout?.pipe(logStream);
+  backendProc.stderr?.on("data", (chunk) => {
+    const s = chunk.toString();
+    stderrTail = (stderrTail + s).slice(-1200);
+    logStream.write(s);
   });
 
-  for (let i = 0; i < 30; i++) {
-    if (await checkHealth()) return;
+  for (let i = 0; i < 35; i++) {
+    if (await checkHealth()) return true;
     await new Promise((r) => setTimeout(r, 300));
   }
+
+  if (app.isPackaged) {
+    dialog.showMessageBox({
+      type: "warning",
+      title: "CoDesk 本地引擎未能启动",
+      message: "未能连接到本地 Python 引擎（127.0.0.1:8895）",
+      detail:
+        `使用的 Python: ${py}\n` +
+        `日志文件: ${logPath}\n\n` +
+        `如首次在干净环境运行，请先安装后端依赖：\n` +
+        `python3 -m venv "${path.join(dataDir, ".venv")}" && "${path.join(dataDir, ".venv", "bin", "pip")}" install fastapi uvicorn pydantic httpx pillow numpy\n` +
+        (stderrTail ? `\n最近错误:\n${stderrTail.slice(-400)}` : ""),
+    });
+  }
+  return false;
 }
 
 function createPetWindow() {

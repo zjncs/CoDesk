@@ -199,8 +199,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         choices=("pixel_only", "pixel_plus_ax"),
-        default="pixel_only",
-        help="Capture mode: pure screen pixels (pixel_only) or pixels + macOS AXUIElement (pixel_plus_ax).",
+        default="pixel_plus_ax",
+        help="Capture mode: pure screen pixels (pixel_only) or pixels + macOS frontmost app (pixel_plus_ax).",
     )
     parser.add_argument(
         "--strategy",
@@ -212,6 +212,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--db",
         default=None,
         help="SQLite database path (default: output/codesk.db; use ':memory:' for ephemeral runs).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Writable directory for codesk.db, settings.json, and memory/ (used by packaged macOS app).",
     )
     parser.add_argument(
         "--live-capture",
@@ -241,19 +246,30 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    data_dir = Path(args.data_dir).expanduser().resolve() if args.data_dir else None
+    if data_dir is not None:
+        data_dir.mkdir(parents=True, exist_ok=True)
+
     if args.db is not None:
         db_path = args.db
     elif args.demo_replay and not args.serve:
         db_path = ":memory:"
+    elif data_dir is not None:
+        db_path = str(data_dir / "codesk.db")
     else:
         db_path = str(_REPO_ROOT / "output" / "codesk.db")
 
-    hub = CoDeskHub(
-        db_path=db_path,
-        capture_mode=args.mode,
-        strategy=args.strategy,
-        offline_capture=args.demo_replay or not args.live_capture,
-    )
+    hub_kwargs: dict[str, Any] = {
+        "db_path": db_path,
+        "capture_mode": args.mode,
+        "strategy": args.strategy,
+        "offline_capture": args.demo_replay or not args.live_capture,
+    }
+    if data_dir is not None:
+        hub_kwargs["settings_path"] = data_dir / "settings.json"
+        hub_kwargs["memory_dir"] = data_dir / "memory"
+
+    hub = CoDeskHub(**hub_kwargs)
 
     if args.demo_replay:
         demo_out = run_demo_replay(hub)

@@ -1,12 +1,78 @@
 {
   "name": "codesk-desktop-pet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CoDesk — Transparent Always-on-Top Desktop Companion Pet (Electron + Python Engine)",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "pack:mac": "electron-builder --mac --dir",
+    "dist:mac": "electron-builder --mac dmg zip",
+    "dist:mac:universal": "electron-builder --mac dmg zip --arm64 --x64"
+  },
+  "build": {
+    "appId": "com.codesk.desktop",
+    "productName": "CoDesk",
+    "directories": {
+      "output": "../dist-release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "pet.html",
+      "pet.js",
+      "panel.html",
+      "panel.js",
+      "panel.css",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../run.py",
+        "to": "backend/run.py"
+      },
+      {
+        "from": "../src",
+        "to": "backend/src",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc"
+        ]
+      },
+      {
+        "from": "../pyproject.toml",
+        "to": "backend/pyproject.toml"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSScreenCaptureUsageDescription": "CoDesk 需要屏幕录制权限以在本地提取画面变化与工作停点，所有图像仅在本地处理。",
+        "NSAppleEventsUsageDescription": "CoDesk 需要读取前台应用名与窗口标题，以准确区分浏览器、编辑器和终端的工作轨迹。"
+      }
+    },
+    "dmg": {
+      "title": "CoDesk ${version}",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
   },
   "devDependencies": {
-    "electron": "^35.0.0"
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
   }
 }
