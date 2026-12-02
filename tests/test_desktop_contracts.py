@@ -273,3 +273,42 @@ def test_privacy_purge_removes_sqlite_daily_and_slot_memory(tmp_path: Path) -> N
             assert f"<!-- capsule:{cap_id} -->" not in content, f"Leaked capsule marker in {p}"
 
     hub.store.close()
+
+
+def test_live_pipeline_reruns_deduplicate_draft_capsules_and_health_revision(tmp_path: Path) -> None:
+    """Repeated live pipeline runs in one session must update draft capsules in-place without duplicates."""
+    clock = [5000.0]
+    hub = CoDeskHub(
+        db_path=tmp_path / "codesk.db",
+        offline_capture=True,
+        settings_path=tmp_path / "settings.json",
+        memory_dir=tmp_path / "memory",
+        time_fn=lambda: clock[0],
+    )
+    client = TestClient(create_app(hub))
+
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["api_revision"] >= 2
+
+    st = client.post("/api/session/start", json={"goal": "去重测试", "capture_mode": "pixel_plus_ax"}).json()
+    sid = st["session_id"]
+    hub.ingest_frame(
+        CapturedFrame(timestamp_ms=5000_000, active_sec=5.0, image_bytes=_fake_jpg((25, 50, 95), "Editor"), width=320, height=180),
+        injected_ocr="def deduplicate_drafts(): pass",
+        app_hint="Code",
+        window_title="harness.py",
+    )
+
+    res1 = hub.harness.run_pipeline(sid, strategy="work_stoppoint", goal_title="去重测试", capture_mode="pixel_plus_ax")
+    ids1 = [c.capsule_id for c in res1.capsules]
+    assert len(ids1) >= 1
+
+    # Simulate 3 subsequent 20s live-capture ticks running the pipeline again
+    for _ in range(3):
+        hub.harness.run_pipeline(sid, strategy="work_stoppoint", goal_title="去重测试", capture_mode="pixel_plus_ax")
+
+    stored = hub.store.list_capsules(session_id=sid)
+    assert len(stored) == len(ids1)
+    assert sorted(c.capsule_id for c in stored) == sorted(ids1)
+    hub.store.close()

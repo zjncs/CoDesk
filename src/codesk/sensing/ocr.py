@@ -51,6 +51,11 @@ class LocalOCREngine:
     def _locate_swift_ocr(self) -> Path | None:
         if platform.system() != "Darwin":
             return None
+        import os
+
+        env_bin = os.environ.get("CODESK_OCR_BIN", "").strip()
+        if env_bin and Path(env_bin).is_file():
+            return Path(env_bin)
         candidate = Path(__file__).resolve().parents[3] / "bin" / "codesk-ocr"
         if candidate.is_file():
             return candidate

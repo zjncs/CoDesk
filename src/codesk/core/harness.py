@@ -404,7 +404,18 @@ class AgentHarness:
         )
         cue_output = self.companion_cue.execute(cue_ctx)
 
+        existing_drafts = {
+            (c.strategy, c.title.strip().lower()): c.capsule_id
+            for c in self.store.list_capsules(session_id=session_id)
+            if c.status == "draft"
+        }
         for cap in strategy_output.capsules:
+            if cap.status == "draft":
+                dedup_key = (cap.strategy, cap.title.strip().lower())
+                if dedup_key in existing_drafts:
+                    cap.capsule_id = existing_drafts[dedup_key]
+                else:
+                    existing_drafts[dedup_key] = cap.capsule_id
             self.store.save_capsule(cap)
 
         stage_traces.append(

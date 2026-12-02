@@ -1,5 +1,5 @@
 const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -47,27 +47,53 @@ function resolvePython() {
   return "python3";
 }
 
+const MIN_API_REVISION = 2;
+
 function checkHealth() {
   return new Promise((resolve) => {
     const req = http.get(`${BACKEND_URL}/api/health`, { timeout: 900 }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => {
+        if (res.statusCode !== 200) {
+          resolve("down");
+          return;
+        }
+        try {
+          const data = JSON.parse(body);
+          if (data && data.service === "codesk" && Number(data.api_revision || 0) >= MIN_API_REVISION) {
+            resolve("compatible");
+          } else {
+            resolve("stale");
+          }
+        } catch (_) {
+          resolve("stale");
+        }
+      });
     });
-    req.on("error", () => resolve(false));
+    req.on("error", () => resolve("down"));
     req.on("timeout", () => {
       req.destroy();
-      resolve(false);
+      resolve("down");
     });
   });
 }
 
 async function ensureBackendRunning() {
-  if (await checkHealth()) {
+  const health = await checkHealth();
+  if (health === "compatible") {
     return true;
+  }
+  if (health === "stale" && process.platform === "darwin") {
+    try {
+      execFileSync("pkill", ["-f", `run\\.py.*--port ${BACKEND_PORT}`], { stdio: "ignore" });
+      await new Promise((r) => setTimeout(r, 500));
+    } catch (_) {}
   }
   const py = resolvePython();
   const dataDir = getDataDir();
   const runPy = path.join(BACKEND_ROOT, "run.py");
+  const ocrBin = path.join(BACKEND_ROOT, "bin", "codesk-ocr");
   const logPath = path.join(dataDir, "backend.log");
   let stderrTail = "";
 
@@ -89,6 +115,7 @@ async function ensureBackendRunning() {
       env: {
         ...process.env,
         PYTHONPATH: path.join(BACKEND_ROOT, "src"),
+        ...(fs.existsSync(ocrBin) ? { CODESK_OCR_BIN: ocrBin } : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     }
@@ -103,7 +130,7 @@ async function ensureBackendRunning() {
   });
 
   for (let i = 0; i < 35; i++) {
-    if (await checkHealth()) return true;
+    if ((await checkHealth()) === "compatible") return true;
     await new Promise((r) => setTimeout(r, 300));
   }
 

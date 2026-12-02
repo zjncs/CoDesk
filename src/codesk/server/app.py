@@ -134,6 +134,7 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
             "status": "ok",
             "service": "codesk",
             "version": "0.2.0",
+            "api_revision": 2,
             "capture_mode": st["capture_mode"],
             "session_status": st["session_status"],
         }

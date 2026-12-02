@@ -21,6 +21,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Compile native macOS Apple Vision OCR helper
+        run: |
+          mkdir -p bin
+          swiftc -O scripts/codesk_ocr.swift -o bin/codesk-ocr
+          chmod +x bin/codesk-ocr
+
       - name: Install Electron & electron-builder
         working-directory: app
         run: npm install
