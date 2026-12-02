@@ -2,7 +2,7 @@
 
 **桌面实时陪伴桌宠与认知沉淀引擎 · Desktop Companion Pet & Implicit-Salience Semantic Diff Engine**
 
-CoDesk 是一个采用 **Electron 透明置顶桌宠壳（`app/`）+ Python 本地感知与 Agent 核心引擎（`src/codesk/`）** 构建的桌面实时陪伴产品。它在完全本地化与严格隐私边界下，将多应用桌面屏幕流实时编译为跨应用工作语义图、个人认知增量胶囊与可审计的纯 Markdown 个人记忆库。
+CoDesk 是一个采用 **Electron 透明置顶桌宠壳（`app/`）+ Python 本地感知与 Agent 核心引擎（`src/codesk/`）** 构建的桌面实时陪伴产品。屏幕抽帧、脏矩形差分、Apple Vision OCR、SQLite 索引与 Markdown 记忆均在本地运行；**启用本地 Ollama 或离线模式时完全本地化**，启用云端大模型（DashScope / OpenAI 兼容）时仅将脱敏后的文本上下文发送至用户自行配置的模型接口。
 
 ---
 

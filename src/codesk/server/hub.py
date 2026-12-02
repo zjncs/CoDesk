@@ -345,6 +345,37 @@ class CoDeskHub:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
 
+    @staticmethod
+    def _read_macos_frontmost_app() -> tuple[str, str]:
+        """Lightweight macOS frontmost app & window title probe (zero external deps)."""
+        if platform.system() != "Darwin":
+            return "", ""
+        script = (
+            'tell application "System Events"\n'
+            '  set frontApp to first application process whose frontmost is true\n'
+            '  set appName to name of frontApp\n'
+            '  set winTitle to ""\n'
+            '  try\n'
+            '    set winTitle to name of front window of frontApp\n'
+            '  end try\n'
+            '  return appName & "|||" & winTitle\n'
+            'end tell'
+        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and "|||" in proc.stdout:
+                app_name, win_title = proc.stdout.strip().split("|||", 1)
+                return app_name.strip(), win_title.strip()
+        except Exception:
+            pass
+        return "", ""
+
     def _live_capture_loop(self) -> None:
         tick = 0
         while not self._capture_stop.is_set():
@@ -353,13 +384,22 @@ class CoDeskHub:
                 sid = self._session_id
                 status = self._clock.status
                 active_sec = self._clock.active_sec(now=self._time_fn())
+                cap_mode = self._capture_mode
             if sid is None or status == "ended":
                 break
             if status == "active":
                 try:
                     frame = self.capture_service.capture(active_sec=active_sec)
                     if frame is not None:
-                        self.ingest_frame(frame)
+                        app_hint = ""
+                        win_title = ""
+                        if cap_mode == "pixel_plus_ax":
+                            app_hint, win_title = self._read_macos_frontmost_app()
+                        self.ingest_frame(
+                            frame,
+                            app_hint=app_hint or None,
+                            window_title=win_title or None,
+                        )
                         tick += 1
                         if tick % 10 == 0:
                             serialized: list[dict[str, Any]] = []
@@ -639,6 +679,17 @@ class CoDeskHub:
             if norm_action in {"confirm", "edit"}:
                 self._pet_state = PetState.CELEBRATE
                 self._cue_text = "沉淀已确认 · 已写入今日个人知识库"
+                try:
+                    self.curator.curate(capsules=[cap], goal_title=self._goal_title)
+                except Exception:
+                    pass
+            elif norm_action == "delete":
+                self._pet_state = PetState.COMPANION_QUIET
+                self._cue_text = "已删去该条卡片并同步清理记忆"
+                try:
+                    self.memory_vault.remove_capsule_from_topics(cap.capsule_id)
+                except Exception:
+                    pass
             cap_dict = serialize_capsule_for_api(cap)
             snapshot = self.get_state()
 
@@ -693,6 +744,10 @@ class CoDeskHub:
             receipt = self.harness.redact_session_segment(
                 sid, s_sec, e_sec, reason=reason
             )
+            # Clean any deleted capsules out of Markdown vault as well
+            for cap in self.store.list_capsules(session_id=sid):
+                if cap.status == "deleted":
+                    self.memory_vault.remove_capsule_from_topics(cap.capsule_id)
             snapshot = self.get_state()
 
         self.broadcaster.publish("state", snapshot)
@@ -705,10 +760,10 @@ class CoDeskHub:
             res = self.harness.chat(sid, text, goal_title=self._goal_title)
             now = self._time_fn()
             self._chat_history.append(
-                {"role": "user", "content": res["user_message"], "ts": now}
+                {"role": "user", "text": res["user_message"], "content": res["user_message"], "ts": now}
             )
             self._chat_history.append(
-                {"role": "assistant", "content": res["reply"], "ts": now}
+                {"role": "assistant", "text": res["reply"], "content": res["reply"], "ts": now}
             )
             if len(self._chat_history) > 100:
                 self._chat_history = self._chat_history[-100:]
@@ -901,3 +956,29 @@ class CoDeskHub:
     def audit_memory_lifecycle(self) -> dict[str, int]:
         with self._lock:
             return self.slot_router.audit_lifecycle()
+
+    def get_resumption_snapshot(self) -> dict[str, Any]:
+        """Return latest goal, confirmed/draft stop-point, evidence, and next step for instant resumption."""
+        with self._lock:
+            all_caps = [c for c in self.store.list_capsules() if c.status != "deleted"]
+            preferred = [c for c in all_caps if c.status in {"confirmed", "edited"}] or all_caps
+            latest = preferred[0] if preferred else None
+            goals = self.daily_kb.list_goals()
+            latest_goal = goals[-1].to_dict() if goals else None
+            return {
+                "has_resumption": latest is not None or latest_goal is not None,
+                "goal": latest_goal["title"] if latest_goal else self._goal_title,
+                "stop_point": (
+                    (latest.confirmed_stop_point or latest.inferred_draft or latest.title)
+                    if latest is not None
+                    else ""
+                ),
+                "next_step": latest.next_step if latest is not None else "",
+                "evidence": (
+                    [item.statement for item in latest.observed_facts[:3]]
+                    if latest is not None
+                    else []
+                ),
+                "capsule_id": latest.capsule_id if latest is not None else None,
+                "status": latest.status if latest is not None else None,
+            }

@@ -47,5 +47,5 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Validate desktop UI script syntax
-        run: node --check desktop/ui/app.js
+      - name: Validate Electron desktop pet JS syntax
+        run: node --check app/main.js && node --check app/preload.js && node --check app/pet.js && node --check app/panel.js

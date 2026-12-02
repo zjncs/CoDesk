@@ -32,6 +32,7 @@ class GoalRequest(BaseModel):
 
 class CapsuleConfirmRequest(BaseModel):
     action: str = "confirm"
+    keep: bool | None = None
     status: str | None = None
     confirmed_stop_point: str | None = None
     conf_text: str | None = None
@@ -189,7 +190,9 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         req = body or CapsuleConfirmRequest()
         action = req.action
-        if req.status and req.status.lower() in {"rejected", "deleted"}:
+        if req.keep is False:
+            action = "delete"
+        elif req.status and req.status.lower() in {"rejected", "deleted"}:
             action = "delete"
         elif req.status and req.status.lower() == "edited":
             action = "edit"
@@ -246,6 +249,10 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
         date_str: str | None = Query(default=None),
     ) -> dict[str, Any]:
         return active_hub.get_daily_report(date_str=date_str)
+
+    @app.get("/api/resumption")
+    async def api_resumption() -> dict[str, Any]:
+        return active_hub.get_resumption_snapshot()
 
     @app.get("/api/settings")
     async def api_get_settings() -> dict[str, Any]:

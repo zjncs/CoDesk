@@ -77,6 +77,21 @@ class MarkdownMemoryVault:
         target.write_text(existing.rstrip() + "\n\n" + "\n".join(block_lines) + "\n", encoding="utf-8")
         return target
 
+    def remove_capsule_from_topics(self, capsule_id: str) -> int:
+        """Remove any Markdown sections linked to ``capsule_id`` after privacy redaction or deletion."""
+        marker = f"<!-- capsule:{capsule_id} -->"
+        removed = 0
+        for path in sorted(self.topics_dir.glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            if marker not in text:
+                continue
+            sections = re.split(r"(?=\n## )", text)
+            kept = [sec for sec in sections if marker not in sec]
+            if len(kept) < len(sections):
+                removed += len(sections) - len(kept)
+                path.write_text("".join(kept).rstrip() + "\n", encoding="utf-8")
+        return removed
+
     def list_files(self) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         for path in sorted(self.root.rglob("*.md")):

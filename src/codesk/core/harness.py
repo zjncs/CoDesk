@@ -533,18 +533,33 @@ class AgentHarness:
         self._session_events[session_id] = kept
         self.store.save_redaction_receipt(receipt)
 
+        # Also delete any already-generated capsules whose evidence slices fall in [start_sec, end_sec]
+        purged_capsule_ids: list[str] = []
+        for cap in self.store.list_capsules(session_id=session_id):
+            if cap.status == "deleted":
+                continue
+            in_range = any(
+                start_sec <= float(sl.active_sec) <= end_sec
+                for sl in cap.evidence_slices
+            )
+            if in_range:
+                cap.status = "deleted"
+                self.store.save_capsule(cap)
+                purged_capsule_ids.append(cap.capsule_id)
+
         self._emit_trace(
             session_id=session_id,
             kind="PRIVACY",
             title="隐私片段硬删除",
             summary=(
                 f"删除区间 [{start_sec:.0f}s, {end_sec:.0f}s]："
-                f"{receipt.redacted_frames} 帧，{receipt.deleted_bytes} bytes"
+                f"{receipt.redacted_frames} 帧，{len(purged_capsule_ids)} 条关联胶囊，{receipt.deleted_bytes} bytes"
             ),
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             payload={
                 "session_id": session_id,
                 "receipt": receipt.to_dict(),
+                "purged_capsule_ids": purged_capsule_ids,
             },
         )
         return receipt

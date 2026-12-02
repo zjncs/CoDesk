@@ -19,7 +19,10 @@ function resolvePython() {
     return process.env.CODESK_PYTHON;
   }
   const candidates = [
-    "/Users/zjn/Desktop/DL-engine/infera-button-demo/.venv/bin/python",
+    path.join(REPO_ROOT, ".venv", "bin", "python"),
+    path.join(REPO_ROOT, ".venv", "bin", "python3"),
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
     "/usr/bin/python3",
   ];
   for (const c of candidates) {
@@ -179,7 +182,7 @@ function buildContextMenu() {
         http.request(`${BACKEND_URL}/api/session/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-        }).end(JSON.stringify({ strategy: "auto", capture_mode: "pixel_only" }));
+        }).end(JSON.stringify({ strategy: "auto", capture_mode: "pixel_plus_ax" }));
       },
     },
     {

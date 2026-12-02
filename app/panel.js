@@ -42,8 +42,24 @@ function renderChat(list) {
     box.innerHTML = `<div class="empty">卡壳时直接问我，我会自动带上你刚才的屏幕上下文。</div>`;
     return;
   }
-  box.innerHTML = list.map((m) => `<div class="msg ${m.role === "user" ? "user" : "assistant"}">${esc(m.text)}</div>`).join("");
+  box.innerHTML = list.map((m) => `<div class="msg ${m.role === "user" ? "user" : "assistant"}">${esc(m.text || m.content || "")}</div>`).join("");
   box.scrollTop = box.scrollHeight;
+}
+
+async function refreshResumption() {
+  const r = await fetch(`${baseUrl}/api/resumption`).then((x) => x.json()).catch(() => null);
+  const banner = el("resumptionBanner");
+  const body = el("resumptionBody");
+  if (!r || !r.has_resumption || (!r.stop_point && !r.next_step)) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const parts = [];
+  if (r.goal) parts.push(`目标：${esc(r.goal)}`);
+  if (r.stop_point) parts.push(`上次停点：${esc(r.stop_point)}`);
+  if (r.next_step) parts.push(`下一步：${esc(r.next_step)}`);
+  body.innerHTML = parts.join("<br/>");
+  banner.classList.remove("hidden");
 }
 
 function applyState(st) {
@@ -114,7 +130,7 @@ el("sessionBtn").onclick = async () => {
     await fetch(`${baseUrl}/api/session/start`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal, strategy: "auto", capture_mode: "pixel_only" }),
+      body: JSON.stringify({ goal, strategy: "auto", capture_mode: "pixel_plus_ax" }),
     });
   }
   const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
@@ -161,18 +177,20 @@ el("capsuleList").addEventListener("click", async (e) => {
     await fetch(`${baseUrl}/api/capsule/${encodeURIComponent(cidConfirm)}/confirm`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keep: true }),
+      body: JSON.stringify({ action: "confirm", keep: true }),
     });
     const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
     applyState(st);
+    refreshResumption();
   } else if (cidDrop) {
     await fetch(`${baseUrl}/api/capsule/${encodeURIComponent(cidDrop)}/confirm`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keep: false }),
+      body: JSON.stringify({ action: "delete", keep: false }),
     });
     const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
     applyState(st);
+    refreshResumption();
   }
 });
 
@@ -215,6 +233,7 @@ async function init() {
   baseUrl = (await window.codeskElectron?.getBackendUrl()) || "http://127.0.0.1:8895";
   const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json()).catch(() => null);
   if (st) applyState(st);
+  refreshResumption();
 
   const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/live";
   function openWS() {
