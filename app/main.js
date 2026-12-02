@@ -349,9 +349,18 @@ ipcMain.on("pet:context-menu", () => {
 });
 
 ipcMain.handle("codesk:backend-url", () => BACKEND_URL);
-ipcMain.handle("codesk:screen-permission", () => {
+ipcMain.handle("codesk:screen-permission", async () => {
   if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
-    const status = systemPreferences.getMediaAccessStatus("screen");
+    let status = systemPreferences.getMediaAccessStatus("screen");
+    if (status !== "granted") {
+      try {
+        await desktopCapturer.getSources({
+          types: ["screen"],
+          thumbnailSize: { width: 16, height: 16 },
+        });
+      } catch (_) {}
+      status = systemPreferences.getMediaAccessStatus("screen");
+    }
     return { status, granted: status === "granted" };
   }
   return { status: "granted", granted: true };

@@ -12,6 +12,7 @@
   "build": {
     "appId": "com.codesk.desktop",
     "productName": "CoDesk",
+    "afterPack": "./scripts/after-pack.js",
     "directories": {
       "output": "../dist-release",
       "buildResources": "build"
