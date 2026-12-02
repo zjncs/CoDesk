@@ -1,7 +1,9 @@
 const el = (id) => document.getElementById(id);
 
 let baseUrl = "http://127.0.0.1:8895";
-let curState = { running: false, paused: false, elapsed_sec: 0, capsules: [], traces: [], chat_history: [] };
+let curState = { session_status: "idle", active_sec: 0, capsules: [], chat_history: [] };
+let isRunning = false;
+let isPaused = false;
 
 function fmtMMSS(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -44,34 +46,23 @@ function renderChat(list) {
   box.scrollTop = box.scrollHeight;
 }
 
-function renderTraces(list) {
-  const box = el("traceList");
-  if (!list || !list.length) {
-    box.innerHTML = `<div class="empty">等待实时感知与图编译轨迹…</div>`;
-    return;
-  }
-  box.innerHTML = list.slice(-40).reverse().map((t) => `
-    <div class="trace-item">
-      <div class="meta">${esc(t.clock || "")} · ${esc(t.kind || "")} ${t.duration_ms != null ? `(${Math.round(t.duration_ms)}ms)` : ""}</div>
-      <div>${esc(t.title || "")} — ${esc(t.summary || "")}</div>
-    </div>
-  `).join("");
-}
-
 function applyState(st) {
   curState = st || curState;
-  el("statusDot").classList.toggle("live", Boolean(curState.running));
-  el("timerLabel").textContent = fmtMMSS(curState.elapsed_sec);
-  el("sessionBtn").textContent = curState.running ? "结束并沉淀" : "开始陪伴";
-  el("sessionBtn").className = curState.running ? "btn danger" : "btn primary";
-  el("pauseBtn").classList.toggle("hidden", !curState.running);
-  el("pauseBtn").textContent = curState.paused ? "恢复" : "暂停";
-  if (curState.daily_goal?.title && !el("goalInput").value) {
-    el("goalInput").value = curState.daily_goal.title;
+  const status = curState.session_status || "idle";
+  isRunning = status === "active" || status === "paused";
+  isPaused = status === "paused";
+  el("statusDot").classList.toggle("live", status === "active");
+  el("timerLabel").textContent = fmtMMSS(curState.active_sec || 0);
+  el("sessionBtn").textContent = isRunning ? "结束并沉淀" : "开始陪伴";
+  el("sessionBtn").className = isRunning ? "btn danger" : "btn primary";
+  el("pauseBtn").classList.toggle("hidden", !isRunning);
+  el("pauseBtn").textContent = isPaused ? "恢复" : "暂停";
+  const goalStr = typeof curState.daily_goal === "string" ? curState.daily_goal : curState.daily_goal?.title || "";
+  if (goalStr && !el("goalInput").value) {
+    el("goalInput").value = goalStr;
   }
   renderCapsules(curState.capsules || []);
   renderChat(curState.chat_history || []);
-  renderTraces(curState.traces || []);
 }
 
 async function refreshDaily() {
@@ -96,7 +87,7 @@ window.addEventListener("keydown", (e) => {
 });
 
 el("sessionBtn").onclick = async () => {
-  if (curState.running) {
+  if (isRunning) {
     await fetch(`${baseUrl}/api/session/end`, { method: "POST" });
   } else {
     const goal = el("goalInput").value.trim() || "自由桌面陪伴";
@@ -111,7 +102,7 @@ el("sessionBtn").onclick = async () => {
 };
 
 el("pauseBtn").onclick = async () => {
-  const ep = curState.paused ? "/api/session/resume" : "/api/session/pause";
+  const ep = isPaused ? "/api/session/resume" : "/api/session/pause";
   await fetch(`${baseUrl}${ep}`, { method: "POST" });
   const st = await fetch(`${baseUrl}/api/state`).then((r) => r.json());
   applyState(st);
@@ -167,7 +158,7 @@ el("capsuleList").addEventListener("click", async (e) => {
 
 el("refreshDailyBtn").onclick = refreshDaily;
 el("redactBtn").onclick = async () => {
-  const end = Math.max(0, curState.elapsed_sec || 60);
+  const end = Math.max(0, curState.active_sec || 60);
   const start = Math.max(0, end - 60);
   await fetch(`${baseUrl}/api/privacy/redact`, {
     method: "POST",

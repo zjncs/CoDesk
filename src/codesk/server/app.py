@@ -8,8 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from codesk.server.hub import CoDeskHub
@@ -57,19 +56,42 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
 
 
-def _resolve_ui_dir() -> Path:
-    # src/codesk/server/app.py -> repo root -> desktop/ui
-    repo_root = Path(__file__).resolve().parents[3]
-    return repo_root / "desktop" / "ui"
+_DEBUG_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"/><title>CoDesk Developer Debug Trace</title>
+<style>
+body{margin:0;padding:18px;background:#090c12;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+h1{font-size:15px;margin:0 0 12px;color:#7dd3fc}
+.bar{display:flex;gap:10px;margin-bottom:14px;color:#94a3b8}
+.row{padding:8px 10px;border-left:3px solid #38bdf8;background:#111622;margin-bottom:6px;border-radius:6px}
+.meta{color:#94a3b8;font-size:11px;margin-bottom:4px}
+pre{margin:6px 0 0;padding:8px;background:#06080d;border-radius:6px;overflow:auto;max-height:180px;color:#cbd5e1}
+</style></head><body>
+<h1>CoDesk Developer Trace Console (Backend Only)</h1>
+<div class="bar" id="bar">Loading...</div>
+<div id="list"></div>
+<script>
+async function load(){
+  const s = await fetch('/api/state').then(r=>r.json());
+  document.getElementById('bar').textContent =
+    `status=${s.session_status} | active=${Math.round(s.active_sec||0)}s | mode=${s.capture_mode} | pet=${s.pet_state} | capsules=${(s.capsules||[]).length} | traces=${(s.traces||[]).length}`;
+  const list = (s.traces||[]).slice(-60).reverse();
+  document.getElementById('list').innerHTML = list.map(t =>
+    `<div class="row"><div class="meta">${t.clock||''} · <b>${t.kind}</b> ${t.duration_ms!=null?`(${Math.round(t.duration_ms)}ms)`:''}</div>`+
+    `<div>${t.title||''} — ${t.summary||''}</div>`+
+    `<pre>${JSON.stringify(t.payload||{}, null, 2)}</pre></div>`
+  ).join('') || '<div style="color:#64748b">No traces yet. Start a session from the CoDesk desktop pet.</div>';
+}
+load(); setInterval(load, 2000);
+</script></body></html>"""
 
 
 def create_app(hub: CoDeskHub | None = None) -> FastAPI:
-    """Create and configure the CoDesk FastAPI application."""
+    """Create and configure the CoDesk FastAPI backend for the Desktop Pet app."""
     active_hub = hub or CoDeskHub()
     app = FastAPI(
-        title="CoDesk Companion Server",
+        title="CoDesk Companion Engine",
         version="0.2.0",
-        description="CoDesk desktop companion REST + WebSocket API",
+        description="CoDesk desktop pet REST + WebSocket backend engine",
     )
     app.state.hub = active_hub
 
@@ -89,25 +111,20 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
         response.headers["Expires"] = "0"
         return response
 
-    ui_dir = _resolve_ui_dir()
-    if ui_dir.is_dir():
-        app.mount("/static", StaticFiles(directory=str(ui_dir)), name="static")
-
     @app.get("/", include_in_schema=False)
-    async def serve_index() -> Any:
-        index_path = ui_dir / "index.html"
-        if index_path.is_file():
-            return FileResponse(
-                str(index_path),
-                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-            )
+    async def serve_root() -> JSONResponse:
         return JSONResponse(
             {
                 "service": "codesk",
                 "status": "ok",
-                "message": "CoDesk API is running; desktop/ui/index.html not found.",
+                "mode": "desktop-pet-engine",
+                "debug_url": "/debug",
             }
         )
+
+    @app.get("/debug", include_in_schema=False)
+    async def serve_debug() -> HTMLResponse:
+        return HTMLResponse(_DEBUG_HTML)
 
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell } = require("electron");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -191,7 +191,7 @@ function buildContextMenu() {
           res.on("end", () => {
             try {
               const st = JSON.parse(raw);
-              const endpoint = st.paused ? "/api/session/resume" : "/api/session/pause";
+              const endpoint = st.session_status === "paused" ? "/api/session/resume" : "/api/session/pause";
               http.request(`${BACKEND_URL}${endpoint}`, { method: "POST" }).end();
             } catch (_) {}
           });
@@ -204,6 +204,15 @@ function buildContextMenu() {
         http.request(`${BACKEND_URL}/api/session/end`, { method: "POST" }).end();
         togglePanel(true);
       },
+    },
+    { type: "separator" },
+    {
+      label: "开发者调试日志 (Debug Trace)",
+      click: () => shell.openExternal(`${BACKEND_URL}/debug`),
+    },
+    {
+      label: "打开 macOS 录屏权限设置",
+      click: () => shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"),
     },
     { type: "separator" },
     {
