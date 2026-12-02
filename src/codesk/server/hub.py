@@ -1,0 +1,763 @@
+"""CoDeskHub: thread-safe session & daily-companion coordinator with WS broadcasting."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import date
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+from codesk.adapters.llm import LLMConfig, LLMGateway
+from codesk.adapters.store import CoDeskStore
+from codesk.core.daily_kb import DailyGoal, DailyKnowledgeBase, DailyReport
+from codesk.core.grounding import ThreeTierCapsule
+from codesk.core.harness import AgentHarness, HarnessResult, TraceSpan
+from codesk.core.privacy import PrivacyGate, RedactionReceipt, RedactionRule
+from codesk.core.strategies.companion_cue import PetState
+from codesk.core.workspace_graph import FrameEvent
+from codesk.sensing.ax_tree import AXWindowSnapshot
+from codesk.sensing.screen_capture import CapturedFrame, ScreenCaptureService
+
+
+@dataclass(slots=True)
+class SessionClock:
+    """Dual-clock tracker strictly excluding paused intervals from ``active_sec``."""
+
+    started_at: float | None = None
+    ended_at: float | None = None
+    paused_at: float | None = None
+    accumulated_paused_sec: float = 0.0
+    status: str = "idle"  # idle | active | paused | ended
+
+    def start(self, now: float | None = None) -> None:
+        t = time.time() if now is None else float(now)
+        self.started_at = t
+        self.ended_at = None
+        self.paused_at = None
+        self.accumulated_paused_sec = 0.0
+        self.status = "active"
+
+    def pause(self, now: float | None = None) -> None:
+        if self.status != "active":
+            return
+        self.paused_at = time.time() if now is None else float(now)
+        self.status = "paused"
+
+    def resume(self, now: float | None = None) -> None:
+        if self.status != "paused":
+            return
+        t = time.time() if now is None else float(now)
+        if self.paused_at is not None:
+            self.accumulated_paused_sec += max(0.0, t - self.paused_at)
+        self.paused_at = None
+        self.status = "active"
+
+    def end(self, now: float | None = None) -> float:
+        t = time.time() if now is None else float(now)
+        if self.status == "paused" and self.paused_at is not None:
+            self.accumulated_paused_sec += max(0.0, t - self.paused_at)
+            self.paused_at = None
+        self.ended_at = t
+        self.status = "ended"
+        return self.active_sec(now=t)
+
+    def wall_sec(self, now: float | None = None) -> float:
+        if self.started_at is None:
+            return 0.0
+        ref = self.ended_at if self.ended_at is not None else (
+            time.time() if now is None else float(now)
+        )
+        return max(0.0, ref - self.started_at)
+
+    def paused_sec(self, now: float | None = None) -> float:
+        extra = 0.0
+        if self.status == "paused" and self.paused_at is not None:
+            ref = time.time() if now is None else float(now)
+            extra = max(0.0, ref - self.paused_at)
+        return max(0.0, self.accumulated_paused_sec + extra)
+
+    def active_sec(self, now: float | None = None) -> float:
+        if self.started_at is None:
+            return 0.0
+        return max(0.0, self.wall_sec(now=now) - self.paused_sec(now=now))
+
+
+class _Broadcaster:
+    """Thread-safe fan-out broadcaster for async WebSocket subscribers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.append((loop, queue))
+        return queue
+
+    def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers = [
+                (loop, q) for (loop, q) in self._subscribers if q is not queue
+            ]
+
+    def publish(self, event_type: str, data: Any) -> None:
+        message = {"type": event_type, "data": data, "ts": time.time()}
+        with self._lock:
+            targets = list(self._subscribers)
+        for loop, queue in targets:
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(self._enqueue_nowait, queue, message)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _enqueue_nowait(
+        queue: asyncio.Queue[dict[str, Any]], message: dict[str, Any]
+    ) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(message)
+        except asyncio.QueueFull:
+            pass
+
+
+def serialize_capsule_for_api(capsule: ThreeTierCapsule) -> dict[str, Any]:
+    """Return canonical ``ThreeTierCapsule.to_dict()`` plus UI convenience aliases."""
+    payload = capsule.to_dict()
+    obs_snippet = "；".join(
+        item.statement for item in capsule.observed_facts if item.statement
+    )
+    first_slice_b64 = ""
+    for sl in capsule.evidence_slices:
+        if sl.image_b64:
+            first_slice_b64 = (
+                sl.image_b64
+                if sl.image_b64.startswith("data:image/")
+                else f"data:image/jpeg;base64,{sl.image_b64}"
+            )
+            break
+    is_unknown = bool(
+        capsule.unknown_spans
+        and not capsule.observed_facts
+        and not capsule.inferred_draft
+    )
+    payload.update(
+        {
+            "id": capsule.capsule_id,
+            "is_unknown": is_unknown,
+            "conf_status": "pending" if capsule.status == "draft" else capsule.status,
+            "obs_snippet": obs_snippet,
+            "inf_summary": capsule.inferred_draft,
+            "conf_text": capsule.confirmed_stop_point,
+            "conf_next_step": capsule.next_step,
+            "evidence_slice_b64": first_slice_b64 or None,
+            "key_terms": list(capsule.concepts),
+        }
+    )
+    return payload
+
+
+class CoDeskHub:
+    """Thread-safe coordinator wrapping AgentHarness, Store, DailyKB, PrivacyGate, and Capture."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str = ":memory:",
+        store: CoDeskStore | None = None,
+        llm_config: LLMConfig | None = None,
+        llm_gateway: LLMGateway | None = None,
+        privacy_gate: PrivacyGate | None = None,
+        daily_kb: DailyKnowledgeBase | None = None,
+        capture_service: ScreenCaptureService | None = None,
+        harness: AgentHarness | None = None,
+        capture_mode: str = "pixel_only",
+        strategy: str = "auto",
+        offline_capture: bool = True,
+        capture_interval_sec: float = 2.0,
+        time_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._time_fn = time_fn or time.time
+        self._offline_capture = offline_capture
+        self._capture_interval_sec = max(0.5, float(capture_interval_sec))
+        self._capture_stop = threading.Event()
+        self._capture_thread: threading.Thread | None = None
+
+        self.store = store or CoDeskStore(db_path)
+        self.llm_gateway = llm_gateway or LLMGateway(llm_config)
+        self.privacy_gate = privacy_gate or PrivacyGate()
+        self.daily_kb = daily_kb or DailyKnowledgeBase(store=self.store)
+        self.capture_service = capture_service or ScreenCaptureService(
+            offline_mode=offline_capture
+        )
+        self.harness = harness or AgentHarness(
+            store=self.store,
+            llm_gateway=self.llm_gateway,
+            privacy_gate=self.privacy_gate,
+            daily_kb=self.daily_kb,
+        )
+
+        self.broadcaster = _Broadcaster()
+        self.harness.set_trace_callback(self._on_trace_span)
+
+        self._clock = SessionClock()
+        self._session_id: str | None = None
+        self._capture_mode: str = self._normalize_capture_mode(capture_mode)
+        self._strategy: str = self._normalize_strategy(strategy)
+        self._pet_state: PetState = PetState.IDLE
+        self._cue_text: str = ""
+        self._goal_title: str = self._load_latest_goal_title()
+        self._chat_history: list[dict[str, Any]] = []
+        self._last_result: HarnessResult | None = None
+
+    # -- Normalization helpers --
+
+    @staticmethod
+    def _normalize_capture_mode(mode: str | None) -> str:
+        val = (mode or "pixel_only").strip().lower()
+        return val if val in {"pixel_only", "pixel_plus_ax"} else "pixel_only"
+
+    @staticmethod
+    def _normalize_strategy(strategy: str | None) -> str:
+        val = (strategy or "auto").strip().lower()
+        return val if val in {"study_notes", "work_stoppoint", "auto"} else "auto"
+
+    def _load_latest_goal_title(self) -> str:
+        today_goals = self.daily_kb.list_goals(date_str=date.today().isoformat())
+        if today_goals:
+            return today_goals[-1].title
+        all_goals = self.daily_kb.list_goals()
+        return all_goals[-1].title if all_goals else ""
+
+    def _on_trace_span(self, span: TraceSpan) -> None:
+        self.broadcaster.publish("trace", span.to_dict())
+
+    # -- Session Lifecycle (Dual-Clock) --
+
+    def start_session(
+        self,
+        *,
+        goal: str | None = None,
+        capture_mode: str | None = None,
+        strategy: str | None = None,
+        target_minutes: int = 60,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a new time-bounded companion session with dual-clock tracking."""
+        with self._lock:
+            now = self._time_fn()
+            if capture_mode is not None:
+                self._capture_mode = self._normalize_capture_mode(capture_mode)
+            if strategy is not None:
+                self._strategy = self._normalize_strategy(strategy)
+            if goal and goal.strip():
+                clean_goal = goal.strip()
+                today_goals = self.daily_kb.list_goals(date_str=date.today().isoformat())
+                if not any(g.title == clean_goal for g in today_goals):
+                    self.set_daily_goal(clean_goal, target_minutes=target_minutes)
+                else:
+                    self._goal_title = clean_goal
+
+            self._session_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
+            self._clock.start(now=now)
+            self.harness.frame_diff.reset()
+            self._pet_state = PetState.COMPANION_QUIET
+            self._cue_text = "安静陪伴中 · 仅在显著变化时记录"
+
+            self.store.save_session(
+                self._session_id,
+                goal_title=self._goal_title,
+                capture_mode=self._capture_mode,
+                strategy=self._strategy,
+                status="active",
+                started_at=now,
+                active_sec=0.0,
+            )
+            snapshot = self.get_state()
+
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": self._pet_state.value, "cue": self._cue_text},
+        )
+        self.broadcaster.publish("state", snapshot)
+        if not self._offline_capture:
+            self._start_live_capture_thread()
+        return snapshot
+
+    def _start_live_capture_thread(self) -> None:
+        self._stop_live_capture_thread()
+        self._capture_stop.clear()
+        self._capture_thread = threading.Thread(
+            target=self._live_capture_loop,
+            name="codesk-live-capture",
+            daemon=True,
+        )
+        self._capture_thread.start()
+
+    def _stop_live_capture_thread(self) -> None:
+        self._capture_stop.set()
+        t = self._capture_thread
+        self._capture_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+
+    def _live_capture_loop(self) -> None:
+        tick = 0
+        while not self._capture_stop.is_set():
+            t0 = time.monotonic()
+            with self._lock:
+                sid = self._session_id
+                status = self._clock.status
+                active_sec = self._clock.active_sec(now=self._time_fn())
+            if sid is None or status == "ended":
+                break
+            if status == "active":
+                try:
+                    frame = self.capture_service.capture(active_sec=active_sec)
+                    if frame is not None:
+                        self.ingest_frame(frame)
+                        tick += 1
+                        if tick % 10 == 0:
+                            serialized: list[dict[str, Any]] = []
+                            with self._lock:
+                                if self._session_id == sid and self._clock.status == "active":
+                                    live_res = self.harness.run_pipeline(
+                                        sid,
+                                        strategy=self._strategy,
+                                        goal_title=self._goal_title,
+                                        capture_mode=self._capture_mode,
+                                    )
+                                    self._last_result = live_res
+                                    serialized = [
+                                        serialize_capsule_for_api(c)
+                                        for c in live_res.capsules
+                                    ]
+                            for cap_dict in serialized:
+                                self.broadcaster.publish("capsule", cap_dict)
+                except Exception:
+                    pass
+            wait_sec = max(0.2, self._capture_interval_sec - (time.monotonic() - t0))
+            self._capture_stop.wait(wait_sec)
+
+    def pause_session(self) -> dict[str, Any]:
+        """Pause the active session so paused intervals are excluded from ``active_sec``."""
+        with self._lock:
+            if self._session_id is None or self._clock.status != "active":
+                return self.get_state()
+            now = self._time_fn()
+            self._clock.pause(now=now)
+            self._pet_state = PetState.UNKNOWN_REST
+            self._cue_text = "已暂停陪伴 · 暂停时段不计入活跃时长"
+            self.store.save_session(
+                self._session_id,
+                goal_title=self._goal_title,
+                capture_mode=self._capture_mode,
+                strategy=self._strategy,
+                status="paused",
+                started_at=self._clock.started_at,
+                active_sec=self._clock.active_sec(now=now),
+            )
+            snapshot = self.get_state()
+
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": self._pet_state.value, "cue": self._cue_text},
+        )
+        self.broadcaster.publish("state", snapshot)
+        return snapshot
+
+    def resume_session(self) -> dict[str, Any]:
+        """Resume a paused session and continue dual-clock active time accumulation."""
+        with self._lock:
+            if self._session_id is None or self._clock.status != "paused":
+                return self.get_state()
+            now = self._time_fn()
+            self._clock.resume(now=now)
+            self._pet_state = PetState.COMPANION_QUIET
+            self._cue_text = "已恢复陪伴会话"
+            self.store.save_session(
+                self._session_id,
+                goal_title=self._goal_title,
+                capture_mode=self._capture_mode,
+                strategy=self._strategy,
+                status="active",
+                started_at=self._clock.started_at,
+                active_sec=self._clock.active_sec(now=now),
+            )
+            snapshot = self.get_state()
+
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": self._pet_state.value, "cue": self._cue_text},
+        )
+        self.broadcaster.publish("state", snapshot)
+        return snapshot
+
+    def end_session(self) -> dict[str, Any]:
+        """End the session, run the full AgentHarness pipeline, and persist progress."""
+        self._stop_live_capture_thread()
+        with self._lock:
+            now = self._time_fn()
+            if self._session_id is None:
+                return {"state": self.get_state(), "capsules": [], "session_id": None}
+
+            sid = self._session_id
+            active_sec = self._clock.end(now=now)
+            result = self.harness.run_pipeline(
+                sid,
+                strategy=self._strategy,
+                goal_title=self._goal_title,
+                capture_mode=self._capture_mode,
+            )
+            self._last_result = result
+
+            # Update daily goal progress with active minutes.
+            if active_sec > 0:
+                self.daily_kb.record_progress(active_sec / 60.0)
+
+            try:
+                self._pet_state = PetState(result.cue_output.pet_state)
+            except ValueError:
+                self._pet_state = PetState.IDLE
+            self._cue_text = result.cue_output.cue_text or "会话已结束并生成认知沉淀"
+
+            self.store.save_session(
+                sid,
+                goal_title=self._goal_title,
+                capture_mode=self._capture_mode,
+                strategy=self._strategy,
+                status="ended",
+                started_at=self._clock.started_at,
+                ended_at=now,
+                active_sec=active_sec,
+                metadata=result.metadata.to_dict(),
+            )
+
+            serialized_capsules = [
+                serialize_capsule_for_api(c) for c in result.capsules
+            ]
+            snapshot = self.get_state()
+
+        for cap_dict in serialized_capsules:
+            self.broadcaster.publish("capsule", cap_dict)
+        if self._cue_text:
+            self.broadcaster.publish(
+                "cue",
+                {"text": self._cue_text, "pet_state": self._pet_state.value},
+            )
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": self._pet_state.value, "cue": self._cue_text},
+        )
+        self.broadcaster.publish("state", snapshot)
+
+        return {
+            "session_id": sid,
+            "active_sec": round(active_sec, 3),
+            "wall_sec": round(self._clock.wall_sec(now=now), 3),
+            "paused_sec": round(self._clock.paused_sec(now=now), 3),
+            "capsules": serialized_capsules,
+            "metadata": result.metadata.to_dict(),
+            "cue": self._cue_text,
+            "pet_state": self._pet_state.value,
+            "state": snapshot,
+        }
+
+    # -- Frame Ingestion (Live or Simulated) --
+
+    def ingest_frame(
+        self,
+        frame: CapturedFrame | None = None,
+        *,
+        image_bytes: bytes | None = None,
+        active_sec: float | None = None,
+        timestamp_ms: int | None = None,
+        app_hint: str = "",
+        window_title: str = "",
+        injected_ocr: str | None = None,
+        injected_ax: AXWindowSnapshot | None = None,
+        auto_start: bool = True,
+    ) -> dict[str, Any]:
+        """Ingest a live or simulated frame into the active session."""
+        with self._lock:
+            if self._session_id is None or self._clock.status == "ended":
+                if not auto_start:
+                    raise RuntimeError("No active CoDesk session; call start_session() first.")
+                self.start_session()
+
+            if self._clock.status == "paused":
+                return {
+                    "skipped": True,
+                    "reason": "session_paused",
+                    "session_id": self._session_id,
+                }
+
+            sid = self._session_id or "sess_default"
+            resolved_active = (
+                float(active_sec)
+                if active_sec is not None
+                else self._clock.active_sec(now=self._time_fn())
+            )
+            if frame is None:
+                if image_bytes is not None:
+                    frame = self.capture_service.inject_frame(
+                        image_bytes,
+                        active_sec=resolved_active,
+                        timestamp_ms=timestamp_ms,
+                    )
+                    frame = self.capture_service.capture(active_sec=resolved_active)
+                else:
+                    frame = self.capture_service.capture(active_sec=resolved_active)
+                    if frame is None:
+                        frame = CapturedFrame(
+                            timestamp_ms=(
+                                timestamp_ms
+                                if timestamp_ms is not None
+                                else int(self._time_fn() * 1000)
+                            ),
+                            active_sec=resolved_active,
+                            image_bytes=b"",
+                            width=0,
+                            height=0,
+                        )
+
+            event, diff_res, pet_state = self.harness.ingest_frame(
+                sid,
+                frame,
+                app_hint=app_hint,
+                window_title=window_title,
+                injected_ocr=injected_ocr,
+                injected_ax=injected_ax,
+                capture_mode=self._capture_mode,
+            )
+            self._pet_state = pet_state
+
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": pet_state.value, "cue": self._cue_text},
+        )
+        return {
+            "session_id": sid,
+            "event": event.to_dict(),
+            "diff": diff_res.to_dict(),
+            "pet_state": pet_state.value,
+        }
+
+    # -- Daily Goal, Capsule Feedback, Privacy Redaction, Chat, Daily Report --
+
+    def set_daily_goal(
+        self,
+        title: str,
+        *,
+        target_minutes: int = 60,
+        date_str: str | None = None,
+    ) -> DailyGoal:
+        """Set or update today's goal contract and broadcast updated state."""
+        with self._lock:
+            goal = self.daily_kb.set_goal(
+                title, target_minutes=target_minutes, date_str=date_str
+            )
+            self._goal_title = goal.title
+            snapshot = self.get_state()
+        self.broadcaster.publish("state", snapshot)
+        return goal
+
+    def confirm_capsule(
+        self,
+        capsule_id: str,
+        *,
+        action: str = "confirm",
+        confirmed_stop_point: str | None = None,
+        next_step: str | None = None,
+        edited_title: str | None = None,
+        preference_note: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Confirm/edit/delete a capsule, updating CognitiveGapFilter and DailyKB."""
+        norm_action = (action or "confirm").strip().lower()
+        if norm_action in {"reject", "rejected", "dismiss"}:
+            norm_action = "delete"
+
+        with self._lock:
+            cap = self.harness.confirm_capsule(
+                capsule_id,
+                action=norm_action,
+                confirmed_stop_point=confirmed_stop_point,
+                next_step=next_step,
+                edited_title=edited_title,
+                preference_note=preference_note,
+            )
+            if cap is None:
+                return None
+            if norm_action in {"confirm", "edit"}:
+                self._pet_state = PetState.CELEBRATE
+                self._cue_text = "沉淀已确认 · 已写入今日个人知识库"
+            cap_dict = serialize_capsule_for_api(cap)
+            snapshot = self.get_state()
+
+        self.broadcaster.publish("capsule", cap_dict)
+        self.broadcaster.publish(
+            "pet_state",
+            {"pet_state": self._pet_state.value, "cue": self._cue_text},
+        )
+        self.broadcaster.publish("state", snapshot)
+        return cap_dict
+
+    def redact_privacy_segment(
+        self,
+        *,
+        session_id: str | None = None,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        window_minutes: float | None = None,
+        keywords: list[str] | None = None,
+        reason: str = "user_requested_range_delete",
+    ) -> RedactionReceipt:
+        """Hard-delete a privacy segment and optionally register keyword redaction rules."""
+        with self._lock:
+            sid = session_id or self._session_id or "global"
+            for kw in keywords or []:
+                clean_kw = kw.strip()
+                if clean_kw:
+                    self.privacy_gate.add_rule(
+                        RedactionRule(
+                            rule_id=f"kw_{uuid.uuid4().hex[:8]}",
+                            kind="text_pattern",
+                            pattern=clean_kw,
+                            reason=reason,
+                        )
+                    )
+
+            cur_active = self._clock.active_sec(now=self._time_fn())
+            events = self.harness.get_session_events(sid)
+            max_ev_sec = max((e.active_sec for e in events), default=cur_active)
+            ref_end = max(cur_active, max_ev_sec)
+
+            if start_sec is not None and end_sec is not None:
+                s_sec, e_sec = float(start_sec), float(end_sec)
+            elif window_minutes is not None:
+                win_sec = max(0.0, float(window_minutes) * 60.0)
+                s_sec = max(0.0, ref_end - win_sec)
+                e_sec = ref_end + 1.0
+            else:
+                s_sec = 0.0
+                e_sec = ref_end + 1.0
+
+            receipt = self.harness.redact_session_segment(
+                sid, s_sec, e_sec, reason=reason
+            )
+            snapshot = self.get_state()
+
+        self.broadcaster.publish("state", snapshot)
+        return receipt
+
+    def chat(self, text: str, *, session_id: str | None = None) -> dict[str, Any]:
+        """Zero-context stuck-chat grounded in current session graph & capsules."""
+        with self._lock:
+            sid = session_id or self._session_id or "daily"
+            res = self.harness.chat(sid, text, goal_title=self._goal_title)
+            now = self._time_fn()
+            self._chat_history.append(
+                {"role": "user", "content": res["user_message"], "ts": now}
+            )
+            self._chat_history.append(
+                {"role": "assistant", "content": res["reply"], "ts": now}
+            )
+            if len(self._chat_history) > 100:
+                self._chat_history = self._chat_history[-100:]
+
+        self.broadcaster.publish(
+            "chat",
+            {
+                "role": "assistant",
+                "content": res["reply"],
+                "session_id": res["session_id"],
+            },
+        )
+        return res
+
+    def get_daily_report(self, *, date_str: str | None = None) -> dict[str, Any]:
+        """Generate the daily companion report with both canonical and UI-friendly keys."""
+        with self._lock:
+            sessions = self.store.list_sessions(limit=200)
+            total_stored_min = sum(float(s.get("active_sec", 0.0)) for s in sessions) / 60.0
+            live_min = (
+                self._clock.active_sec(now=self._time_fn()) / 60.0
+                if self._clock.status in {"active", "paused"}
+                else 0.0
+            )
+            total_active_min = round(total_stored_min + live_min, 2)
+            report: DailyReport = self.harness.build_daily_report(
+                date_str=date_str,
+                total_active_min=total_active_min,
+            )
+            data = report.to_dict()
+
+            # Compute goal progress percentage
+            total_target = sum(g.target_minutes for g in report.goals)
+            total_done = sum(g.completed_minutes for g in report.goals)
+            if total_target > 0:
+                progress_pct = round(min(100.0, (total_done / total_target) * 100.0), 1)
+            else:
+                progress_pct = 0.0
+
+            primary_goal = (
+                report.goals[-1].title if report.goals else self._goal_title
+            )
+            data.update(
+                {
+                    "date": report.date_str,
+                    "daily_goal": primary_goal,
+                    "goal_progress_pct": progress_pct,
+                    "session_count": len(sessions),
+                    "total_active_minutes": report.total_active_min,
+                    "confirmed_learnings": list(report.key_learnings),
+                    "unfinished_stoppoints": list(report.unfinished_stop_points),
+                    "next_day_resumption": report.next_day_suggestion,
+                }
+            )
+            return data
+
+    # -- Full State Snapshot --
+
+    def get_state(self) -> dict[str, Any]:
+        """Return a thread-safe JSON-serializable snapshot of the hub state."""
+        with self._lock:
+            now = self._time_fn()
+            capsules = [
+                serialize_capsule_for_api(c)
+                for c in self.store.list_capsules()
+                if c.status != "deleted"
+            ]
+            traces = [t.to_dict() for t in self.harness.get_traces(limit=100)]
+            goals = [g.to_dict() for g in self.daily_kb.list_goals()]
+            rules = [r.to_dict() for r in self.daily_kb.list_preference_rules()]
+            return {
+                "session_id": self._session_id,
+                "session_status": self._clock.status,
+                "status": self._clock.status,
+                "active_sec": round(self._clock.active_sec(now=now), 3),
+                "wall_sec": round(self._clock.wall_sec(now=now), 3),
+                "paused_sec": round(self._clock.paused_sec(now=now), 3),
+                "capture_mode": self._capture_mode,
+                "strategy": self._strategy,
+                "pet_state": self._pet_state.value,
+                "cue_text": self._cue_text,
+                "daily_goal": self._goal_title,
+                "goals": goals,
+                "capsules": capsules,
+                "traces": traces,
+                "chat_history": list(self._chat_history),
+                "preference_rules": rules,
+            }

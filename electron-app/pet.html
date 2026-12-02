@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>CoDesk Pet</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body {
+      width: 240px;
+      height: 240px;
+      overflow: hidden;
+      background: transparent !important;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    }
+    .stage {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding-bottom: 10px;
+    }
+    .bubble {
+      max-width: 210px;
+      padding: 7px 12px;
+      margin-bottom: 8px;
+      border-radius: 14px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      color: #f1f5f9;
+      font-size: 12px;
+      line-height: 1.45;
+      text-align: center;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      opacity: 0;
+      transform: translateY(6px) scale(0.96);
+      transition: opacity 0.28s ease, transform 0.28s ease;
+      pointer-events: none;
+    }
+    .bubble.show {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+    .pet-hitbox {
+      width: 148px;
+      height: 148px;
+      cursor: grab;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      transition: transform 0.2s ease;
+    }
+    .pet-hitbox:active { cursor: grabbing; transform: scale(0.96); }
+    .pet-hitbox:hover { transform: translateY(-2px); }
+
+    svg.pet-svg {
+      width: 142px;
+      height: 142px;
+      filter: drop-shadow(0 10px 18px rgba(15, 23, 42, 0.34));
+      overflow: visible;
+    }
+
+    @keyframes breathe {
+      0%, 100% { transform: translateY(0) scaleY(1); }
+      50% { transform: translateY(-2.5px) scaleY(1.02); }
+    }
+    @keyframes writePaw {
+      0%, 100% { transform: translate(0, 0) rotate(0deg); }
+      50% { transform: translate(4px, -3px) rotate(-10deg); }
+    }
+    @keyframes floatZ {
+      0% { opacity: 0; transform: translate(0, 4px) scale(0.8); }
+      40% { opacity: 0.9; }
+      100% { opacity: 0; transform: translate(8px, -16px) scale(1.1); }
+    }
+
+    #petBodyGroup { transform-origin: 70px 108px; animation: breathe 3.4s ease-in-out infinite; }
+    body.state-NOTING_DIFF #rightPaw { transform-origin: 96px 108px; animation: writePaw 0.55s ease-in-out infinite; }
+    .zzz { opacity: 0; font-weight: 700; fill: #93c5fd; font-size: 13px; }
+    body.state-UNKNOWN_REST .zzz { animation: floatZ 2.4s ease-in-out infinite; }
+    body.state-UNKNOWN_REST .zzz2 { animation-delay: 1.1s; }
+    #notePad { opacity: 0; transition: opacity 0.3s ease; }
+    body.state-NOTING_DIFF #notePad { opacity: 1; }
+  </style>
+</head>
+<body class="state-IDLE">
+  <div class="stage">
+    <div id="bubble" class="bubble">点我打开 CoDesk</div>
+    <div id="petHitbox" class="pet-hitbox" title="左键打开卡片 · 拖拽移动 · 右键菜单">
+      <svg class="pet-svg" viewBox="0 0 140 140" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <radialGradient id="furGrad" cx="42%" cy="32%" r="65%">
+            <stop offset="0%" stop-color="#ffffff" />
+            <stop offset="72%" stop-color="#eef2ff" />
+            <stop offset="100%" stop-color="#cbd5e1" />
+          </radialGradient>
+          <radialGradient id="auraGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+          </radialGradient>
+        </defs>
+
+        <!-- Soft Ambient Aura -->
+        <circle id="aura" cx="70" cy="82" r="56" fill="url(#auraGrad)" />
+
+        <!-- Desk Cushion -->
+        <ellipse cx="70" cy="122" rx="46" ry="11" fill="#1e293b" fill-opacity="0.72" />
+
+        <g id="petBodyGroup">
+          <!-- Tail -->
+          <path d="M 106 106 Q 128 96 122 76" fill="none" stroke="#dbe4f3" stroke-width="9" stroke-linecap="round" />
+
+          <!-- Ears -->
+          <path d="M 38 56 L 30 24 L 58 40 Z" fill="url(#furGrad)" stroke="#94a3b8" stroke-width="1.5" stroke-linejoin="round" />
+          <path d="M 38 50 L 34 31 L 51 42 Z" fill="#fda4af" fill-opacity="0.7" />
+          <path d="M 102 56 L 110 24 L 82 40 Z" fill="url(#furGrad)" stroke="#94a3b8" stroke-width="1.5" stroke-linejoin="round" />
+          <path d="M 102 50 L 106 31 L 89 42 Z" fill="#fda4af" fill-opacity="0.7" />
+
+          <!-- Rounded Chubby Body + Head -->
+          <path d="M 30 88 C 30 48, 44 36, 70 36 C 96 36, 110 48, 110 88 C 110 112, 96 120, 70 120 C 44 120, 30 112, 30 88 Z"
+                fill="url(#furGrad)" stroke="#94a3b8" stroke-width="1.6" />
+
+          <!-- Collar + Live Status Gem -->
+          <path d="M 42 94 Q 70 103 98 94" fill="none" stroke="#334155" stroke-width="4.5" stroke-linecap="round" />
+          <circle id="statusGem" cx="70" cy="99" r="5" fill="#64748b" stroke="#ffffff" stroke-width="1.4" />
+
+          <!-- Cheeks -->
+          <ellipse cx="47" cy="76" rx="6" ry="3.5" fill="#fda4af" fill-opacity="0.55" />
+          <ellipse cx="93" cy="76" rx="6" ry="3.5" fill="#fda4af" fill-opacity="0.55" />
+
+          <!-- Eyes (track cursor!) -->
+          <g id="eyesOpen">
+            <circle cx="54" cy="67" r="6.5" fill="#0f172a" />
+            <circle id="pupilL" cx="55.5" cy="65.5" r="2.3" fill="#ffffff" />
+            <circle cx="86" cy="67" r="6.5" fill="#0f172a" />
+            <circle id="pupilR" cx="87.5" cy="65.5" r="2.3" fill="#ffffff" />
+          </g>
+          <g id="eyesClosed" style="display:none;">
+            <path d="M 47 68 Q 54 73 61 68" fill="none" stroke="#0f172a" stroke-width="2.4" stroke-linecap="round" />
+            <path d="M 79 68 Q 86 73 93 68" fill="none" stroke="#0f172a" stroke-width="2.4" stroke-linecap="round" />
+          </g>
+
+          <!-- Cute Cat Mouth -->
+          <path d="M 65 75 Q 70 79 70 74 Q 70 79 75 75" fill="none" stroke="#334155" stroke-width="2" stroke-linecap="round" />
+
+          <!-- Paws -->
+          <ellipse cx="49" cy="113" rx="11" ry="7.5" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4" />
+          <g id="rightPaw">
+            <ellipse cx="91" cy="113" rx="11" ry="7.5" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4" />
+          </g>
+
+          <!-- Tiny Notebook when NOTING_DIFF -->
+          <g id="notePad">
+            <rect x="88" y="102" width="24" height="18" rx="3" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4" />
+            <line x1="92" y1="108" x2="108" y2="108" stroke="#d97706" stroke-width="1.4" />
+            <line x1="92" y1="113" x2="104" y2="113" stroke="#d97706" stroke-width="1.4" />
+          </g>
+        </g>
+
+        <!-- Sleeping Zzz for UNKNOWN_REST -->
+        <text class="zzz" x="106" y="42">z</text>
+        <text class="zzz zzz2" x="116" y="30">Z</text>
+      </svg>
+    </div>
+  </div>
+  <script src="pet.js"></script>
+</body>
+</html>

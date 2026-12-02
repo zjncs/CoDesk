@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CoDesk — 桌面陪伴与认知沉淀工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" onerror="this.onerror=null;this.href='./styles.css';" />
+</head>
+<body class="mode-drawer">
+  <div id="app-shell" class="app-shell">
+    <!-- Left / Primary Companion Pet Stage -->
+    <aside id="pet-stage" class="pet-stage" data-pet-state="IDLE">
+      <!-- Top Bar: Drag Region + Daily Goal Chip + Window Controls -->
+      <header class="stage-header" data-tauri-drag-region>
+        <div class="brand-cluster" data-tauri-drag-region>
+          <span class="ws-dot" id="ws-dot" title="实时连接状态"></span>
+          <span class="brand-name">CoDesk</span>
+          <span class="pet-state-pill" id="pet-state-pill">IDLE</span>
+        </div>
+
+        <div class="stage-header-actions">
+          <button class="icon-btn" id="btn-pet-skin" title="切换桌宠形态（几何桌猫 / 极简光球）" aria-label="切换桌宠形态">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </button>
+          <button class="icon-btn tauri-only" id="btn-pin-top" title="置顶窗口" aria-label="置顶窗口" data-active="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 17v5"></path>
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+            </svg>
+          </button>
+          <button class="icon-btn" id="btn-toggle-drawer" title="展开/收起工作台抽屉 (Cmd/Ctrl+Shift+Space)" aria-label="展开/收起工作台">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+              <line x1="9" y1="3" x2="9" y2="21"></line>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Subtle Daily Goal Chip -->
+      <div class="goal-chip-wrap">
+        <button class="goal-chip" id="goal-chip" title="点击编辑今日目标">
+          <span class="goal-chip-tag">今日目标</span>
+          <span class="goal-chip-text" id="goal-chip-text">点击设定今日陪伴目标…</span>
+          <span class="goal-chip-edit">编辑</span>
+        </button>
+        <form class="goal-editor hidden" id="goal-editor">
+          <input
+            type="text"
+            id="goal-input"
+            class="goal-input"
+            placeholder="例如：完成实验消融分析并整理论文第三节笔记"
+            maxlength="160"
+            autocomplete="off"
+          />
+          <div class="goal-editor-actions">
+            <button type="submit" class="btn btn-xs btn-primary">保存</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-goal-cancel">取消</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Pet Interactive Canvas / SVG Stage -->
+      <div class="pet-viewport" id="pet-viewport">
+        <!-- Subtle Speech Bubble (SPEAKING_CUE) -->
+        <div class="pet-speech-bubble hidden" id="pet-speech-bubble" role="status" aria-live="polite">
+          <div class="speech-tag">克制提醒</div>
+          <p class="speech-text" id="pet-speech-text"></p>
+          <button class="speech-close" id="btn-speech-dismiss" aria-label="关闭提醒">&times;</button>
+        </div>
+
+        <!-- Clickable Pet Container -->
+        <div class="pet-avatar-btn" id="pet-avatar-btn" role="button" tabindex="0" title="点击开始 / 暂停陪伴会话">
+          <!-- Skin 1: Original Geometric CoDesk Cat -->
+          <svg id="pet-cat-svg" class="pet-svg pet-cat-svg" viewBox="0 0 220 220" xmlns="http://www.w3.org/2000/svg" aria-label="CoDesk 桌面伴侣">
+            <defs>
+              <radialGradient id="petAuraGrad" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="var(--pet-glow)" stop-opacity="0.34" />
+                <stop offset="68%" stop-color="var(--pet-glow)" stop-opacity="0.09" />
+                <stop offset="100%" stop-color="var(--pet-glow)" stop-opacity="0" />
+              </radialGradient>
+              <linearGradient id="catBodyGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#253143" />
+                <stop offset="100%" stop-color="#17202d" />
+              </linearGradient>
+              <linearGradient id="catEarInner" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#f5b041" stop-opacity="0.72" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.28" />
+              </linearGradient>
+              <linearGradient id="deskPadGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="rgba(56,189,248,0.16)" />
+                <stop offset="100%" stop-color="rgba(245,176,65,0.16)" />
+              </linearGradient>
+            </defs>
+
+            <!-- Soft ambient aura -->
+            <circle class="pet-aura" cx="110" cy="112" r="88" fill="url(#petAuraGrad)" />
+
+            <!-- Desk horizon shadow -->
+            <ellipse cx="110" cy="184" rx="64" ry="10" fill="rgba(0,0,0,0.34)" />
+
+            <!-- Animated Breathing Body Group -->
+            <g class="pet-breathe">
+              <!-- Subtle tail -->
+              <path
+                class="pet-tail"
+                d="M152 162 C176 158, 184 136, 174 122 C169 115, 160 118, 163 125"
+                fill="none"
+                stroke="#2a384c"
+                stroke-width="9"
+                stroke-linecap="round"
+              />
+
+              <!-- Seated geometric body -->
+              <path
+                d="M66 176 C66 138, 78 122, 110 122 C142 122, 154 138, 154 176 Z"
+                fill="url(#catBodyGrad)"
+                stroke="rgba(255,255,255,0.12)"
+                stroke-width="1.5"
+              />
+
+              <!-- Collar & luminous core gem -->
+              <path d="M84 126 Q110 136 136 126" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="3" stroke-linecap="round" />
+              <circle class="pet-core-gem" cx="110" cy="133" r="4.5" fill="var(--pet-accent)" />
+
+              <!-- Head group -->
+              <g class="pet-head">
+                <!-- Left & Right geometric ears -->
+                <polygon points="68,84 62,42 94,64" fill="#1e2938" stroke="rgba(255,255,255,0.12)" stroke-width="1.4" stroke-linejoin="round" />
+                <polygon points="71,78 67,51 88,66" fill="url(#catEarInner)" />
+                <polygon points="152,84 158,42 126,64" fill="#1e2938" stroke="rgba(255,255,255,0.12)" stroke-width="1.4" stroke-linejoin="round" />
+                <polygon points="149,78 153,51 132,66" fill="url(#catEarInner)" />
+
+                <!-- Head contour -->
+                <rect x="64" y="60" width="92" height="72" rx="34" fill="url(#catBodyGrad)" stroke="rgba(255,255,255,0.14)" stroke-width="1.5" />
+
+                <!-- Forehead subtle geometric chevron -->
+                <path d="M102 68 L110 74 L118 68" fill="none" stroke="rgba(56,189,248,0.45)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+
+                <!-- Open Eyes (cursor-tracking pupils) -->
+                <g class="pet-eyes-open" id="pet-eyes-open">
+                  <ellipse cx="90" cy="96" rx="10.5" ry="11.5" fill="#0b1017" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+                  <ellipse cx="130" cy="96" rx="10.5" ry="11.5" fill="#0b1017" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+                  <g id="pupil-left">
+                    <circle cx="90" cy="96" r="5.2" fill="var(--pet-eye)" />
+                    <circle cx="92" cy="93.5" r="1.8" fill="#ffffff" />
+                  </g>
+                  <g id="pupil-right">
+                    <circle cx="130" cy="96" r="5.2" fill="var(--pet-eye)" />
+                    <circle cx="132" cy="93.5" r="1.8" fill="#ffffff" />
+                  </g>
+                </g>
+
+                <!-- Closed Peaceful Eyes (UNKNOWN_REST) -->
+                <g class="pet-eyes-closed" id="pet-eyes-closed">
+                  <path d="M80 97 Q90 104 100 97" fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-linecap="round" />
+                  <path d="M120 97 Q130 104 140 97" fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-linecap="round" />
+                </g>
+
+                <!-- Happy Curved Eyes (CELEBRATE) -->
+                <g class="pet-eyes-happy" id="pet-eyes-happy">
+                  <path d="M80 98 Q90 88 100 98" fill="none" stroke="#34d399" stroke-width="2.6" stroke-linecap="round" />
+                  <path d="M120 98 Q130 88 140 98" fill="none" stroke="#34d399" stroke-width="2.6" stroke-linecap="round" />
+                </g>
+
+                <!-- Nose & subtle mouth -->
+                <polygon points="107,108 113,108 110,111.5" fill="#f5b041" />
+                <path d="M104 114 Q110 118 116 114" fill="none" stroke="rgba(255,255,255,0.36)" stroke-width="1.5" stroke-linecap="round" />
+
+                <!-- Whiskers -->
+                <g stroke="rgba(255,255,255,0.22)" stroke-width="1.2" stroke-linecap="round">
+                  <line x1="56" y1="102" x2="72" y2="104" />
+                  <line x1="55" y1="110" x2="72" y2="110" />
+                  <line x1="148" y1="104" x2="164" y2="102" />
+                  <line x1="148" y1="110" x2="165" y2="110" />
+                </g>
+              </g>
+
+              <!-- Resting Paws -->
+              <ellipse cx="88" cy="174" rx="13" ry="8" fill="#233042" stroke="rgba(255,255,255,0.12)" stroke-width="1.2" />
+              <ellipse class="pet-right-paw" cx="132" cy="174" rx="13" ry="8" fill="#233042" stroke="rgba(255,255,255,0.12)" stroke-width="1.2" />
+
+              <!-- Noting Diff Stylus & Mini Pad (visible on NOTING_DIFF) -->
+              <g class="pet-noting-group" id="pet-noting-group">
+                <rect x="122" y="164" width="38" height="22" rx="4" fill="url(#deskPadGrad)" stroke="rgba(56,189,248,0.55)" stroke-width="1.2" />
+                <line x1="128" y1="171" x2="152" y2="171" stroke="rgba(56,189,248,0.65)" stroke-width="1.4" stroke-linecap="round" />
+                <line x1="128" y1="177" x2="146" y2="177" stroke="rgba(245,176,65,0.65)" stroke-width="1.4" stroke-linecap="round" />
+                <g class="pet-stylus">
+                  <line x1="146" y1="150" x2="136" y2="173" stroke="#38bdf8" stroke-width="3" stroke-linecap="round" />
+                  <circle cx="136" cy="173" r="2.2" fill="#f5b041" />
+                </g>
+              </g>
+            </g>
+
+            <!-- Floating Zzz (UNKNOWN_REST) -->
+            <g class="pet-zzz" id="pet-zzz" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, monospace" font-weight="600">
+              <text class="zzz-1" x="156" y="76" font-size="12">z</text>
+              <text class="zzz-2" x="168" y="61" font-size="15">z</text>
+              <text class="zzz-3" x="182" y="45" font-size="18">Z</text>
+            </g>
+
+            <!-- Celebrate Sparkles (CELEBRATE) -->
+            <g class="pet-sparkles" id="pet-sparkles" stroke="#f5b041" stroke-width="1.8" stroke-linecap="round">
+              <path d="M46 66 L46 76 M41 71 L51 71" />
+              <path d="M174 62 L174 72 M169 67 L179 67" stroke="#34d399" />
+              <path d="M110 28 L110 38 M105 33 L115 33" stroke="#38bdf8" />
+            </g>
+          </svg>
+
+          <!-- Skin 2: Minimal Luminous Orb Mode -->
+          <div id="pet-orb-view" class="pet-orb-view hidden" aria-label="CoDesk 极简光球模式">
+            <div class="orb-halo-outer"></div>
+            <div class="orb-halo-mid"></div>
+            <div class="orb-core" id="orb-core">
+              <div class="orb-pupil" id="orb-pupil"></div>
+            </div>
+            <div class="orb-zzz" id="orb-zzz">z z z</div>
+          </div>
+        </div>
+
+        <!-- Subtle Honesty Status Line -->
+        <div class="pet-caption" id="pet-caption">点击桌宠或下方按钮开始陪伴会话</div>
+      </div>
+
+      <!-- Session Controls Footer -->
+      <footer class="stage-footer">
+        <div class="session-controls">
+          <button class="btn btn-primary session-primary-btn" id="btn-session-primary">开始陪伴</button>
+          <button class="btn btn-ghost hidden" id="btn-session-end">结束并沉淀</button>
+        </div>
+
+        <div class="session-telemetry">
+          <div class="telemetry-item">
+            <span class="telemetry-label">活跃时长</span>
+            <span class="telemetry-value mono" id="active-clock">00:00</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">采集模式</span>
+            <select id="select-capture-mode" class="mini-select" aria-label="采集模式">
+              <option value="pixel_only">Pixel Only</option>
+              <option value="pixel_plus_ax">Pixel + AX</option>
+            </select>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">陪伴策略</span>
+            <select id="select-strategy" class="mini-select" aria-label="陪伴策略">
+              <option value="auto">Auto</option>
+              <option value="study_notes">学习笔记</option>
+              <option value="work_stoppoint">工作停点</option>
+            </select>
+          </div>
+        </div>
+      </footer>
+    </aside>
+
+    <!-- Right / Interactive Workspace Drawer -->
+    <main id="workspace-drawer" class="workspace-drawer">
+      <nav class="drawer-tabs" role="tablist" aria-label="CoDesk 工作台标签">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="capsules">
+          <span>Semantic Diff 胶囊</span>
+          <span class="tab-badge" id="badge-capsules">0</span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="chat">
+          <span>零解释陪伴对话</span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="report">
+          <span>今日知识库与日报</span>
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="trace">
+          <span>Harness Trace</span>
+          <span class="tab-badge" id="badge-trace">0</span>
+        </button>
+      </nav>
+
+      <!-- TAB 1: Semantic Diff Capsules -->
+      <section class="tab-panel active" id="panel-capsules" role="tabpanel">
+        <div class="panel-toolbar">
+          <div class="filter-chips" id="capsule-filters">
+            <button class="chip active" data-filter="all">全部</button>
+            <button class="chip" data-filter="pending">待确认</button>
+            <button class="chip" data-filter="confirmed">已确认</button>
+            <button class="chip" data-filter="unknown">UNKNOWN</button>
+          </div>
+          <button class="btn btn-xs btn-ghost" id="btn-refresh-state">同步状态</button>
+        </div>
+
+        <div class="capsules-list" id="capsules-list">
+          <div class="empty-state">
+            <div class="empty-title">尚无 Semantic Diff 认知胶囊</div>
+            <p class="empty-desc">开始陪伴会话后，CoDesk 会自动滤除重复与已知噪音，仅将高显著性变化整理为 OBS / INF / CONF 三层胶囊。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Zero-Context Companion Chat -->
+      <section class="tab-panel" id="panel-chat" role="tabpanel">
+        <div class="chat-feed" id="chat-feed">
+          <div class="chat-msg assistant">
+            <div class="chat-avatar">Co</div>
+            <div class="chat-bubble">
+              <div class="chat-meta">CoDesk · 零解释陪伴</div>
+              <div class="chat-body">无需重新解释你的背景。直接说你卡在哪里、想回看刚才哪一步，或让我帮你收拢一个最小下一步。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chat-quick-prompts" id="chat-quick-prompts">
+          <button class="quick-prompt-btn" data-prompt="我刚才卡在哪里了？结合最近的桌面变化给我一个最小下一步。">我卡在哪里了？</button>
+          <button class="quick-prompt-btn" data-prompt="把最近这段时间的屏幕变化整理成 3 条清晰要点。">总结刚才的变化</button>
+          <button class="quick-prompt-btn" data-prompt="如果我现在要暂离，帮我写一条可直接续接的停点记录。">生成离席停点</button>
+        </div>
+
+        <form class="chat-composer" id="chat-form">
+          <input
+            type="text"
+            id="chat-input"
+            class="chat-input"
+            placeholder="直接提问，无需解释上下文…"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-primary chat-send-btn" id="btn-chat-send">发送</button>
+        </form>
+      </section>
+
+      <!-- TAB 3: Daily Knowledge Base & Report -->
+      <section class="tab-panel" id="panel-report" role="tabpanel">
+        <div class="panel-toolbar">
+          <div class="toolbar-title">今日个人知识库与一日陪伴日报</div>
+          <button class="btn btn-xs btn-ghost" id="btn-refresh-report">刷新日报</button>
+        </div>
+
+        <div class="report-scroll" id="report-content">
+          <div class="report-card" id="report-goal-card">
+            <div class="report-card-header">
+              <span class="report-card-title">今日目标进度</span>
+              <span class="pill pill-conf" id="report-date-pill">Today</span>
+            </div>
+            <div class="report-goal-text" id="report-goal-text">尚未设定今日目标</div>
+            <div class="progress-track">
+              <div class="progress-fill" id="report-progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="report-metrics-row" id="report-metrics-row">
+              <div class="metric-box"><span class="metric-num" id="metric-sessions">0</span><span class="metric-lbl">会话数</span></div>
+              <div class="metric-box"><span class="metric-num" id="metric-confirmed">0</span><span class="metric-lbl">已确认沉淀</span></div>
+              <div class="metric-box"><span class="metric-num" id="metric-pending">0</span><span class="metric-lbl">待续接停点</span></div>
+              <div class="metric-box"><span class="metric-num" id="metric-active-min">0m</span><span class="metric-lbl">活跃陪伴</span></div>
+            </div>
+          </div>
+
+          <div class="report-grid">
+            <div class="report-card">
+              <div class="report-card-header">
+                <span class="report-card-title">已确认知识沉淀 (CONF)</span>
+              </div>
+              <ul class="report-list" id="report-learnings-list">
+                <li class="report-list-empty">暂无已确认沉淀</li>
+              </ul>
+            </div>
+
+            <div class="report-card">
+              <div class="report-card-header">
+                <span class="report-card-title">未完成停点与次日续接快照</span>
+              </div>
+              <ul class="report-list" id="report-stoppoints-list">
+                <li class="report-list-empty">暂无未完成停点</li>
+              </ul>
+              <div class="resumption-box hidden" id="report-resumption-box"></div>
+            </div>
+          </div>
+
+          <div class="report-card">
+            <div class="report-card-header">
+              <span class="report-card-title">隐私抹除与硬删除契约 (PrivacyGate)</span>
+              <span class="pill pill-obs">本地优先 · 可审计回执</span>
+            </div>
+            <p class="privacy-desc">指定敏感关键词或时间窗，立即对原始帧与敏感文本执行前置脱敏或硬删除，并返回可审计回执。</p>
+            <form class="privacy-form" id="privacy-form">
+              <input type="text" id="privacy-reason" class="field-input" placeholder="原因或敏感关键词（例如：银行卡 / 密码 / 私人聊天）" />
+              <input type="number" id="privacy-window" class="field-input field-narrow" placeholder="最近分钟数 (默认15)" min="1" max="1440" value="15" />
+              <button type="submit" class="btn btn-danger" id="btn-privacy-redact">隐私抹除</button>
+            </form>
+            <div class="receipt-box hidden" id="privacy-receipt-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Harness Trace (DeepSeek-style) -->
+      <section class="tab-panel" id="panel-trace" role="tabpanel">
+        <div class="panel-toolbar trace-toolbar">
+          <div class="filter-chips" id="trace-filters">
+            <button class="chip active" data-kind="ALL">ALL</button>
+            <button class="chip" data-kind="SENSING">SENSING</button>
+            <button class="chip" data-kind="GRAPH">GRAPH</button>
+            <button class="chip" data-kind="COGNITIVE_GAP">COGNITIVE_GAP</button>
+            <button class="chip" data-kind="DIFF">DIFF</button>
+            <button class="chip" data-kind="STRATEGY">STRATEGY</button>
+            <button class="chip" data-kind="PRIVACY">PRIVACY</button>
+            <button class="chip" data-kind="DAILY_KB">DAILY_KB</button>
+            <button class="chip" data-kind="CHAT">CHAT</button>
+          </div>
+          <button class="btn btn-xs btn-ghost" id="btn-clear-trace">清空视图</button>
+        </div>
+
+        <div class="trace-rail" id="trace-rail">
+          <div class="empty-state">
+            <div class="empty-title">等待 AgentHarness Trace 事件</div>
+            <p class="empty-desc">每次感知、图谱编译、认知缺口过滤、Semantic Diff 与策略调度都将以毫秒级 Span 实时呈现。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Evidence Slice Lightbox Modal -->
+  <div class="lightbox hidden" id="slice-lightbox" role="dialog" aria-modal="true" aria-label="局部高清切片预览">
+    <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+    <div class="lightbox-card">
+      <button class="lightbox-close" id="lightbox-close" aria-label="关闭">&times;</button>
+      <img id="lightbox-img" src="" alt="局部证据切片" />
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js" onerror="var s=document.createElement('script');s.src='./app.js';document.body.appendChild(s);"></script>
+</body>
+</html>

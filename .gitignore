@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & Local Runtime Data
+.env
+.env.local
+data/
+output/
+*.db
+*.sqlite
+*.sqlite3
+
+# Captured Media
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.png
+!desktop/src-tauri/icons/*.png
+!docs/assets/*.png
+
+# Rust / Tauri / Node / Compiled macOS helpers
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+node_modules/
+bin/
+
+# OS
+.DS_Store
+Thumbs.db
