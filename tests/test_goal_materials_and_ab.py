@@ -162,3 +162,53 @@ def test_personal_knowledge_crud_and_ab_condition_isolation(tmp_path) -> None:
     assert client.get("/api/debug/runs").json()["items"] == []
     assert client.delete(f"/api/knowledge/{kb_id}").status_code == 200
     assert not (tmp_path / "memory" / "knowledge" / f"{kb_id}.md").exists()
+
+
+def test_branching_trajectory_and_illustrated_markdown_notes(tmp_path) -> None:
+    hub = _make_hub(tmp_path)
+    app = create_app(hub=hub)
+    client = TestClient(app)
+
+    client.post("/api/session/start", json={"goal": "上统计课"})
+    frames = [
+        ("Keynote", "统计课第3章.key", (20, 40, 80)),
+        ("Safari", "例题网页 - 95%置信区间", (200, 160, 40)),
+        ("VS Code", "课后练习.py", (40, 180, 90)),
+        ("Safari", "例题网页 - t分布表", (180, 60, 120)),
+        ("Notion", "课堂笔记", (90, 90, 220)),
+    ]
+    for app_name, title, rgb in frames:
+        b64 = base64.b64encode(_make_jpeg_bytes(rgb)).decode("ascii")
+        r = client.post("/api/frame/ingest", json={"image_b64": b64, "app_hint": app_name, "window_title": title})
+        assert r.status_code == 200
+
+    # Branching trajectory: 看课件 -> (查例题 / 写练习) -> 整理笔记
+    traj = client.get("/api/trajectory").json()
+    steps = traj["steps"]
+    assert len(steps) == 3
+    assert steps[0]["type"] == "step" and steps[0]["stage"] == "看课件"
+    assert steps[1]["type"] == "branch"
+    assert {b["stage"] for b in steps[1]["branches"]} == {"查例题", "写练习"}
+    assert steps[2]["type"] == "step" and steps[2]["stage"] == "整理笔记"
+
+    # Compile portable illustrated Markdown note ("整理本节课")
+    r_comp = client.post("/api/notes/compile", json={"goal_title": "上统计课"})
+    assert r_comp.status_code == 200
+    note = r_comp.json()["note"]
+    assert note["filename"] == "上统计课.md"
+    assert note["images_count"] >= 1
+    assert "assets/上统计课_1.jpg" in note["content"]
+
+    # Asset image is served cleanly
+    r_img = client.get("/api/notes/assets/上统计课_1.jpg")
+    assert r_img.status_code == 200
+    assert r_img.headers["content-type"].startswith("image/jpeg")
+
+    # Edit and delete note
+    r_save = client.put("/api/notes/上统计课", json={"content": "# 上统计课\n\n- 手动补充要点\n"})
+    assert r_save.status_code == 200
+    assert "手动补充要点" in r_save.json()["note"]["content"]
+
+    r_del = client.delete("/api/notes/上统计课")
+    assert r_del.status_code == 200
+    assert client.get("/api/notes").json()["items"] == []

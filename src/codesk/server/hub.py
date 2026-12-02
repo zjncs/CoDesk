@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import base64
 from datetime import date, datetime
 from pathlib import Path
 import platform
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1134,6 +1136,265 @@ class CoDeskHub:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in scored[:limit]]
 
+    # -- Branching Today Trajectory & Illustrated Portable Markdown Notes --
+
+    @staticmethod
+    def _classify_activity_stage(app_hint: str, window_title: str) -> str:
+        low = f"{app_hint} {window_title}".lower()
+        if any(k in low for k in ("keynote", "powerpoint", "slides", "preview", "pdf", "讲义", "课件", "ppt")):
+            return "看课件"
+        if any(k in low for k in ("safari", "chrome", "arc", "firefox", "edge", "例题", "公式", "wiki", "arxiv")):
+            return "查例题"
+        if any(k in low for k in ("code", "cursor", "pycharm", "terminal", "iterm", "xcode", "jupyter", "rstudio", "练习", "作业")):
+            return "写练习"
+        if any(k in low for k in ("notion", "obsidian", "notes", "typora", "word", "pages", "笔记", "markdown")):
+            return "整理笔记"
+        return (app_hint or "桌面窗口").strip()
+
+    def get_trajectory(self, *, session_id: str | None = None) -> dict[str, Any]:
+        """Build a compact branching trajectory ('看课件 → 查例题 / 写练习 → 整理笔记') with clickable frame nodes."""
+        timeline = self.get_timeline(session_id=session_id, limit=60)
+        if not timeline:
+            return {"goal_title": self._goal_title, "steps": [], "total_events": 0}
+
+        # Collapse consecutive events in the same stage into runs
+        runs: list[dict[str, Any]] = []
+        for ev in timeline:
+            stage = self._classify_activity_stage(ev.get("app_hint", ""), ev.get("window_title", ""))
+            node = {
+                "event_id": ev["event_id"],
+                "clock": ev["clock"],
+                "app_hint": ev.get("app_hint", ""),
+                "window_title": ev.get("window_title", ""),
+                "summary": ev.get("summary", ""),
+                "has_screenshot": ev.get("has_screenshot", False),
+            }
+            if runs and runs[-1]["stage"] == stage:
+                runs[-1]["nodes"].append(node)
+                runs[-1]["end_clock"] = ev["clock"]
+            else:
+                runs.append({
+                    "stage": stage,
+                    "start_clock": ev["clock"],
+                    "end_clock": ev["clock"],
+                    "nodes": [node],
+                })
+
+        # Merge alternating pairs (A -> B -> A) into a parallel branch step (A / B)
+        steps: list[dict[str, Any]] = []
+        i = 0
+        while i < len(runs):
+            if (
+                i + 2 < len(runs)
+                and runs[i]["stage"] == runs[i + 2]["stage"]
+                and runs[i]["stage"] != runs[i + 1]["stage"]
+            ):
+                stage_a = runs[i]["stage"]
+                stage_b = runs[i + 1]["stage"]
+                nodes_a = list(runs[i]["nodes"]) + list(runs[i + 2]["nodes"])
+                nodes_b = list(runs[i + 1]["nodes"])
+                j = i + 3
+                while j < len(runs) and runs[j]["stage"] in {stage_a, stage_b}:
+                    if runs[j]["stage"] == stage_a:
+                        nodes_a.extend(runs[j]["nodes"])
+                    else:
+                        nodes_b.extend(runs[j]["nodes"])
+                    j += 1
+                steps.append({
+                    "type": "branch",
+                    "branches": [
+                        {"stage": stage_a, "nodes": nodes_a[-4:]},
+                        {"stage": stage_b, "nodes": nodes_b[-4:]},
+                    ],
+                })
+                i = j
+            else:
+                steps.append({
+                    "type": "step",
+                    "stage": runs[i]["stage"],
+                    "nodes": runs[i]["nodes"][-4:],
+                })
+                i += 1
+
+        return {
+            "goal_title": self._goal_title,
+            "steps": steps,
+            "total_events": len(timeline),
+        }
+
+    def _notes_dir(self) -> Path:
+        notes_dir = self.memory_vault.root / "notes"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        (notes_dir / "assets").mkdir(parents=True, exist_ok=True)
+        return notes_dir
+
+    @staticmethod
+    def _safe_note_slug(name: str) -> str:
+        clean = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", (name or "").strip()).strip("_")
+        return (clean[:48] or f"note_{date.today().isoformat()}")
+
+    def list_notes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            notes_dir = self._notes_dir()
+            items: list[dict[str, Any]] = []
+            for p in sorted(notes_dir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True):
+                content = p.read_text(encoding="utf-8")
+                first_line = next((ln.lstrip("# ").strip() for ln in content.splitlines() if ln.strip()), p.stem)
+                items.append({
+                    "slug": p.stem,
+                    "title": first_line or p.stem,
+                    "filename": p.name,
+                    "updated_at": round(p.stat().st_mtime, 1),
+                    "content": content,
+                    "path": str(p),
+                })
+            return items
+
+    def compile_session_note(
+        self,
+        *,
+        goal_title: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Pick useful captured frames from the session and build a portable illustrated Markdown note."""
+        with self._lock:
+            title = (goal_title or self._goal_title or f"课堂笔记_{date.today().isoformat()}").strip()
+            slug = self._safe_note_slug(title)
+            notes_dir = self._notes_dir()
+            assets_dir = notes_dir / "assets"
+
+            sid = session_id or self._session_id
+            if not sid and self.harness._session_events:
+                sid = next(reversed(self.harness._session_events.keys()))
+            events = self.harness.get_session_events(sid) if sid else []
+
+            # Pick up to 6 informative non-static frames that have image_b64
+            candidates = [ev for ev in events if ev.image_b64 and (not ev.is_static or ev.ocr_text)]
+            if not candidates:
+                candidates = [ev for ev in events if ev.image_b64]
+            if len(candidates) > 6:
+                ranked_ids = {
+                    ev.event_id
+                    for ev in sorted(
+                        candidates,
+                        key=lambda e: (1 if e.ocr_text else 0, e.diff_score),
+                        reverse=True,
+                    )[:6]
+                }
+                selected = [ev for ev in candidates if ev.event_id in ranked_ids][:6]
+            else:
+                selected = candidates
+
+            lines: list[str] = [
+                f"# {title}",
+                "",
+                f"- **日期**：{date.today().isoformat()}",
+                f"- **来源**：CoDesk 本轮采集整理（共摘录 {len(selected)} 张关键画面）",
+                "",
+            ]
+
+            materials = self.list_materials(title)["whitelisted"]
+            if materials:
+                lines.append("## 相关材料")
+                for m in materials:
+                    if m.get("url"):
+                        lines.append(f"- [{m['label']}]({m['url']})")
+                    else:
+                        lines.append(f"- {m['label']}")
+                lines.append("")
+
+            lines.append("## 关键画面与要点")
+            if not selected:
+                lines.append("- 本轮暂无可摘录的屏幕关键画面，你可以直接在这里补充笔记要点。")
+                lines.append("")
+            else:
+                for idx, ev in enumerate(selected, start=1):
+                    clock = datetime.fromtimestamp(ev.timestamp_ms / 1000.0).strftime("%H:%M:%S")
+                    img_name = f"{slug}_{idx}.jpg"
+                    try:
+                        raw_img = base64.b64decode(ev.image_b64)
+                        (assets_dir / img_name).write_bytes(raw_img)
+                    except Exception:
+                        img_name = ""
+                    header = f"{clock} · {ev.app_hint}" + (f"（{ev.window_title[:40]}）" if ev.window_title else "")
+                    lines.append(f"### {idx}. {header}")
+                    if img_name:
+                        lines.append(f"![{header}](assets/{img_name})")
+                    summary = ev.readable_text()[:260] if ev.ocr_text else f"画面变化关键帧（Δ={ev.diff_score:.2f}）"
+                    lines.append(f"- **要点**：{summary}")
+                    lines.append(f"- **来源时间**：{clock}")
+                    lines.append("")
+
+            kb_items = [
+                k for k in self.store.list_personal_knowledge()
+                if not k.get("goal_title") or k["goal_title"].strip().lower() == title.lower()
+            ][:5]
+            if kb_items:
+                lines.append("## 确认保留的方法与结论")
+                for k in kb_items:
+                    lines.append(f"- **{k['title']}**：{k['method_text']}")
+                    if k.get("condition_text"):
+                        lines.append(f"  - 适用条件：{k['condition_text']}")
+                lines.append("")
+
+            note_path = notes_dir / f"{slug}.md"
+            content = "\n".join(lines)
+            note_path.write_text(content, encoding="utf-8")
+            note_obj = {
+                "slug": slug,
+                "title": title,
+                "filename": note_path.name,
+                "updated_at": round(note_path.stat().st_mtime, 1),
+                "content": content,
+                "path": str(note_path),
+                "images_count": len(selected),
+            }
+            all_notes = self.list_notes()
+        self.broadcaster.publish("notes", {"items": all_notes})
+        return note_obj
+
+    def save_note(self, slug: str, content: str) -> dict[str, Any]:
+        safe = self._safe_note_slug(slug)
+        with self._lock:
+            note_path = self._notes_dir() / f"{safe}.md"
+            note_path.write_text(content, encoding="utf-8")
+            first_line = next((ln.lstrip("# ").strip() for ln in content.splitlines() if ln.strip()), safe)
+            note_obj = {
+                "slug": safe,
+                "title": first_line or safe,
+                "filename": note_path.name,
+                "updated_at": round(note_path.stat().st_mtime, 1),
+                "content": content,
+                "path": str(note_path),
+            }
+            all_notes = self.list_notes()
+        self.broadcaster.publish("notes", {"items": all_notes})
+        return note_obj
+
+    def delete_note(self, slug: str) -> bool:
+        safe = self._safe_note_slug(slug)
+        with self._lock:
+            notes_dir = self._notes_dir()
+            note_path = notes_dir / f"{safe}.md"
+            if not note_path.exists():
+                return False
+            note_path.unlink()
+            for img in (notes_dir / "assets").glob(f"{safe}_*.jpg"):
+                try:
+                    img.unlink()
+                except Exception:
+                    pass
+            all_notes = self.list_notes()
+        self.broadcaster.publish("notes", {"items": all_notes})
+        return True
+
+    def get_note_asset_path(self, filename: str) -> Path | None:
+        clean = Path(filename).name
+        if not clean or clean != filename or ".." in clean:
+            return None
+        path = self._notes_dir() / "assets" / clean
+        return path if path.exists() and path.is_file() else None
+
     # -- R&D Debug Audit Runs --
 
     def list_debug_runs(self, limit: int = 40) -> list[dict[str, Any]]:
@@ -1220,6 +1481,8 @@ class CoDeskHub:
                     "ts": now,
                     "experiment_condition": cond,
                     "goal_title": self._goal_title,
+                    "selected_frames": res.get("selected_frames", [])[:3],
+                    "used_materials": res.get("used_materials", [])[:4],
                 }
             )
             if len(self._chat_history) > 100:

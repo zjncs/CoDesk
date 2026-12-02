@@ -5,16 +5,17 @@ let authToken = "";
 let curState = {
   session_status: "idle",
   active_sec: 0,
+  capture_mode: "pixel_plus_ax",
+  daily_goal: "",
   chat_history: [],
   experiment_condition: "goal_and_materials",
   materials: { goal_title: "", whitelisted: [], candidates: [], dismissed: [] },
-  personal_knowledge_count: 0,
 };
 let syncedActiveSec = 0;
 let syncedAtMs = Date.now();
-let timelineItems = [];
-let knowledgeItems = [];
-let debugRuns = [];
+let notesItems = [];
+let activeNote = null;
+let noteEditing = false;
 let sending = false;
 
 function apiFetch(path, opts = {}) {
@@ -42,50 +43,63 @@ function updateLiveTimer() {
     status === "active"
       ? syncedActiveSec + Math.max(0, (Date.now() - syncedAtMs) / 1000)
       : syncedActiveSec;
-  el("timerLabel").textContent = fmtMMSS(sec);
+  const timerEl = el("settingTimerText");
+  if (timerEl) timerEl.textContent = `本轮 ${fmtMMSS(sec)}`;
 }
 setInterval(updateLiveTimer, 500);
 
-// -- Modal helpers --
-function openModal(id) {
-  el(id).classList.remove("hidden");
+// -- Frame Lightbox --
+function showFrameModal(title, meta, imgSrc) {
+  el("frameModalTitle").textContent = title || "原始画面";
+  el("frameModalMeta").textContent = meta || "";
+  el("frameModalImg").src = imgSrc.startsWith("data:") || imgSrc.startsWith("http")
+    ? imgSrc
+    : `data:image/jpeg;base64,${imgSrc}`;
+  el("frameModal").classList.remove("hidden");
 }
-function closeModal(id) {
-  el(id).classList.add("hidden");
-}
-document.addEventListener("click", (e) => {
-  const closeId = e.target.getAttribute("data-close-modal");
-  if (closeId) closeModal(closeId);
+el("closeFrameModal").onclick = () => el("frameModal").classList.add("hidden");
+el("frameModal").addEventListener("click", (e) => {
+  if (e.target === el("frameModal")) el("frameModal").classList.add("hidden");
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    closeModal("frameModal");
-    closeModal("knowledgeModal");
-  }
+  if (e.key === "Escape") el("frameModal").classList.add("hidden");
 });
 
-// -- Goal Materials Whitelist & Candidates --
+async function openEventFrame(eventId) {
+  const snap = await apiFetch(`/api/timeline/${encodeURIComponent(eventId)}/screenshot`)
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  if (snap?.image_b64) {
+    showFrameModal(
+      `${snap.clock || ""} · ${snap.app_hint || "屏幕画面"}`,
+      snap.summary || snap.window_title || "",
+      snap.image_b64
+    );
+  }
+}
+
+// -- Tab 1: Workspace Materials & Candidates --
 function renderMaterials(matData) {
-  const data = matData || { goal_title: "", whitelisted: [], candidates: [] };
+  const data = matData || { whitelisted: [], candidates: [] };
   const whitelisted = Array.isArray(data.whitelisted) ? data.whitelisted : [];
   const candidates = Array.isArray(data.candidates) ? data.candidates : [];
 
-  el("materialCount").textContent = String(whitelisted.length);
   const list = el("materialList");
   if (!whitelisted.length) {
-    list.innerHTML = `<li class="material-empty">还没有添加本轮材料，可粘贴网页链接或接受下方候选。</li>`;
+    list.innerHTML = `<li class="empty-line">当前目标下还没有材料，开始看屏或添加网页链接后会出现在这里。</li>`;
   } else {
     list.innerHTML = whitelisted
       .map((m) => {
-        const icon = m.kind === "url" ? "🔗" : m.kind === "snapshot" ? "🖼" : "🖥";
-        const actionType = m.url ? "open-url" : m.has_screenshot ? "open-mat-shot" : "";
         const titleTip = m.url || m.window_title || m.app_name || m.label;
+        const kind = m.url ? "url" : m.app_name ? "app" : "snapshot";
         return `
-          <li class="material-row">
-            <button type="button" class="material-link" data-mat-action="${actionType}" data-url="${esc(m.url)}" data-mat-id="${esc(m.material_id)}" title="${esc(titleTip)}">
-              <span>${icon}</span><span class="mat-text">${esc(m.label)}</span>
+          <li class="ws-item">
+            <button type="button" class="ws-main-btn" data-open-kind="${kind}" data-url="${esc(m.url)}" data-app="${esc(m.app_name)}" data-mat-id="${esc(m.material_id)}" title="${esc(titleTip)}">
+              <span class="ws-label">${esc(m.label)}</span>
+              <span class="ws-arrow">↗</span>
             </button>
-            <button type="button" class="mat-del" data-mat-delete="${esc(m.material_id)}" title="移出白名单">×</button>
+            ${m.has_screenshot ? `<button type="button" class="ws-mini-btn" data-peek-shot="${esc(m.material_id)}" title="查看当时画面">🖼</button>` : ""}
+            <button type="button" class="ws-mini-btn del" data-del-mat="${esc(m.material_id)}" title="归错了，移出">×</button>
           </li>`;
       })
       .join("");
@@ -99,13 +113,13 @@ function renderMaterials(matData) {
   } else {
     candWrap.classList.remove("hidden");
     candList.innerHTML = candidates
-      .slice(-4)
+      .slice(-3)
       .map(
         (c) => `
-        <li class="candidate-row">
-          <div class="cand-name" title="${esc(c.window_title || c.app_name)}">${esc(c.label)}</div>
-          <div class="cand-actions">
-            <button type="button" class="btn xs primary" data-cand-accept="${esc(c.material_id)}">+ 加入</button>
+        <li class="cand-item">
+          <span class="cand-name" title="${esc(c.window_title || c.app_name)}">${esc(c.label)}</span>
+          <div class="cand-btns">
+            <button type="button" class="btn xs primary" data-cand-accept="${esc(c.material_id)}">加入</button>
             <button type="button" class="btn xs" data-cand-dismiss="${esc(c.material_id)}">忽略</button>
           </div>
         </li>`
@@ -122,40 +136,8 @@ async function refreshMaterials() {
   }
 }
 
-el("materialForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const rawUrl = el("materialUrl").value.trim();
-  const title = el("materialTitle").value.trim();
-  const fb = el("materialFeedback");
-  fb.textContent = "";
-  if (!rawUrl) return;
-  const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-  try {
-    const parsed = new URL(normalized);
-    if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("invalid");
-    const res = await apiFetch("/api/materials", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "url",
-        url: parsed.href,
-        label: title || parsed.hostname,
-        status: "whitelisted",
-      }),
-    });
-    if (!res.ok) throw new Error("save_failed");
-    const data = await res.json();
-    el("materialForm").reset();
-    renderMaterials(data.materials);
-    fb.textContent = "已加入本轮材料范围";
-    setTimeout(() => { fb.textContent = ""; }, 2000);
-  } catch (_) {
-    fb.textContent = "请输入有效网页链接（如 https://...）";
-  }
-};
-
 el("materialList").addEventListener("click", async (e) => {
-  const delId = e.target.getAttribute("data-mat-delete");
+  const delId = e.target.getAttribute("data-del-mat");
   if (delId) {
     const res = await apiFetch(`/api/materials/${encodeURIComponent(delId)}/decision`, {
       method: "POST",
@@ -165,22 +147,42 @@ el("materialList").addEventListener("click", async (e) => {
     if (res?.materials) renderMaterials(res.materials);
     return;
   }
-  const btn = e.target.closest(".material-link");
-  if (!btn) return;
-  const action = btn.getAttribute("data-mat-action");
-  if (action === "open-url") {
-    const url = btn.getAttribute("data-url");
-    if (url) {
-      window.codeskElectron?.openMaterialLink?.(url).catch(() => {
-        el("materialFeedback").textContent = "无法打开该网页链接。";
-      });
-    }
-  } else if (action === "open-mat-shot") {
-    const mid = btn.getAttribute("data-mat-id");
-    const snap = await apiFetch(`/api/materials/${encodeURIComponent(mid)}/screenshot`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+
+  const peekId = e.target.getAttribute("data-peek-shot");
+  if (peekId) {
+    const snap = await apiFetch(`/api/materials/${encodeURIComponent(peekId)}/screenshot`)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
     if (snap?.image_b64) {
-      showFrameModal(snap.label || "材料快照", `${snap.app_name || ""} ${snap.window_title || ""}`.trim(), snap.image_b64);
+      showFrameModal(snap.label || "当时画面", snap.window_title || snap.app_name || "", snap.image_b64);
     }
+    return;
+  }
+
+  const btn = e.target.closest(".ws-main-btn");
+  if (!btn) return;
+  const kind = btn.getAttribute("data-open-kind");
+  if (kind === "url") {
+    const url = btn.getAttribute("data-url");
+    if (url) window.codeskElectron?.openMaterialLink?.(url).catch(() => {});
+  } else if (kind === "app") {
+    const appName = btn.getAttribute("data-app");
+    if (appName) {
+      const ok = await window.codeskElectron?.activateApp?.(appName).catch(() => false);
+      if (!ok) {
+        const mid = btn.getAttribute("data-mat-id");
+        const snap = await apiFetch(`/api/materials/${encodeURIComponent(mid)}/screenshot`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+        if (snap?.image_b64) showFrameModal(snap.label, snap.window_title || appName, snap.image_b64);
+      }
+    }
+  } else {
+    const mid = btn.getAttribute("data-mat-id");
+    const snap = await apiFetch(`/api/materials/${encodeURIComponent(mid)}/screenshot`)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    if (snap?.image_b64) showFrameModal(snap.label, snap.window_title || "", snap.image_b64);
   }
 });
 
@@ -197,318 +199,285 @@ el("candidateList").addEventListener("click", async (e) => {
   if (res?.materials) renderMaterials(res.materials);
 });
 
-// -- Original Screenshot Modal --
-function showFrameModal(title, meta, b64) {
-  el("frameModalTitle").textContent = title || "原始画面";
-  el("frameModalMeta").textContent = meta || "";
-  el("frameModalImg").src = b64.startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}`;
-  openModal("frameModal");
+el("toggleAddLink").onclick = () => {
+  const form = el("materialForm");
+  form.classList.toggle("hidden");
+  if (!form.classList.contains("hidden")) el("materialUrl").focus();
+};
+
+el("materialForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const rawUrl = el("materialUrl").value.trim();
+  const title = el("materialTitle").value.trim();
+  const fb = el("materialFeedback");
+  fb.textContent = "";
+  if (!rawUrl) return;
+  const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  try {
+    const parsed = new URL(normalized);
+    if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("invalid");
+    const res = await apiFetch("/api/materials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "url", url: parsed.href, label: title || parsed.hostname }),
+    });
+    if (!res.ok) throw new Error("fail");
+    const data = await res.json();
+    el("materialForm").reset();
+    el("materialForm").classList.add("hidden");
+    renderMaterials(data.materials);
+  } catch (_) {
+    fb.textContent = "请输入有效网页链接";
+  }
+};
+
+// -- Today's Branching Trajectory --
+function renderTrajectoryStageCard(stageObj) {
+  const nodes = Array.isArray(stageObj.nodes) ? stageObj.nodes : [];
+  return `
+    <div class="traj-card">
+      <div class="traj-stage">${esc(stageObj.stage)}</div>
+      <div class="traj-nodes">
+        ${nodes
+          .map(
+            (n) => `
+          <button type="button" class="traj-node-btn" data-traj-event="${esc(n.event_id)}" title="${esc(n.summary || n.window_title)}">
+            <span class="traj-node-text">${esc(n.clock)} · ${esc(n.window_title || n.app_hint || "画面")}</span>
+            ${n.has_screenshot ? `<span>🖼</span>` : ""}
+          </button>`
+          )
+          .join("")}
+      </div>
+    </div>`;
 }
 
-// -- Chronological Timeline --
-function renderTimeline() {
-  const box = el("timelineList");
-  el("timelineCount").textContent = String(timelineItems.length);
-  if (!timelineItems.length) {
-    box.innerHTML = `<div class="empty-hint">开启陪伴后，这里只记录画面上可核对的关键变化，每条都能点回原画面；静止画面不做思维推断。</div>`;
+async function openTrajectory() {
+  el("workspaceMain").classList.add("hidden");
+  el("trajectoryPane").classList.remove("hidden");
+  const data = await apiFetch("/api/trajectory").then((r) => r.json()).catch(() => ({ steps: [] }));
+  const steps = Array.isArray(data.steps) ? data.steps : [];
+  const box = el("trajectoryFlow");
+  if (!steps.length) {
+    box.innerHTML = `<div class="empty-line">开启看屏后，这里会按「看课件 → 查例题 / 写练习 → 整理笔记」展开今日轨迹，点节点可回到对应画面。</div>`;
     return;
   }
-  box.innerHTML = timelineItems
-    .slice()
-    .reverse()
+  const parts = [];
+  steps.forEach((step, idx) => {
+    if (idx > 0) parts.push(`<div class="traj-arrow">↓</div>`);
+    if (step.type === "branch" && Array.isArray(step.branches)) {
+      parts.push(`<div class="traj-branches">${step.branches.map(renderTrajectoryStageCard).join("")}</div>`);
+    } else {
+      parts.push(renderTrajectoryStageCard(step));
+    }
+  });
+  box.innerHTML = parts.join("");
+}
+
+el("openTrajectoryBtn").onclick = () => openTrajectory();
+el("backWorkspaceBtn").onclick = () => {
+  el("trajectoryPane").classList.add("hidden");
+  el("workspaceMain").classList.remove("hidden");
+};
+el("trajectoryFlow").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-traj-event]");
+  if (!btn) return;
+  openEventFrame(btn.getAttribute("data-traj-event"));
+});
+
+// -- Tab 2: Knowledge Base (Portable Illustrated Markdown Notes) --
+function renderMarkdownPreview(md) {
+  const lines = String(md || "").split("\n");
+  const out = [];
+  let inList = false;
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line.trim()) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      continue;
+    }
+    const imgMatch = line.match(/^!\[(.*?)\]\(assets\/([^)]+)\)$/);
+    if (imgMatch) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      const alt = esc(imgMatch[1]);
+      const file = encodeURIComponent(imgMatch[2]);
+      const src = `${baseUrl}/api/notes/assets/${file}?token=${encodeURIComponent(authToken)}`;
+      out.push(`<img src="${src}" alt="${alt}" data-note-img="${src}" data-note-alt="${alt}" />`);
+      continue;
+    }
+    if (line.startsWith("### ")) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<h3>${esc(line.slice(4))}</h3>`);
+    } else if (line.startsWith("## ")) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<h2>${esc(line.slice(3))}</h2>`);
+    } else if (line.startsWith("# ")) {
+      if (inList) { out.push("</ul>"); inList = false; }
+      out.push(`<h1>${esc(line.slice(2))}</h1>`);
+    } else if (line.startsWith("- ")) {
+      if (!inList) { out.push("<ul>"); inList = true; }
+      const formatted = esc(line.slice(2)).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      out.push(`<li>${formatted}</li>`);
+    } else {
+      if (inList) { out.push("</ul>"); inList = false; }
+      const formatted = esc(line).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+      out.push(`<p>${formatted}</p>`);
+    }
+  }
+  if (inList) out.push("</ul>");
+  return out.join("");
+}
+
+function renderNotesList() {
+  const list = el("notesList");
+  if (!notesItems.length) {
+    list.innerHTML = `<li class="empty-line">还没有 Markdown 笔记。点击上方「整理本节课」，CoDesk 会从本轮画面挑出关键截图与要点生成可带走的笔记。</li>`;
+    return;
+  }
+  list.innerHTML = notesItems
     .map(
-      (item) => `
-      <div class="tl-item ${item.is_static ? "static" : ""}">
-        <span class="tl-clock">${esc(item.clock)}</span>
-        <div class="tl-main">
-          <div class="tl-app">${esc(item.app_hint || "屏幕")}${item.window_title ? ` · ${esc(item.window_title.slice(0, 48))}` : ""}</div>
-          <div class="tl-summary">${esc(item.summary)}</div>
+      (n) => `
+      <li class="note-row" data-note-slug="${esc(n.slug)}">
+        <div>
+          <div class="note-title">${esc(n.title)}</div>
+          <div class="note-file">${esc(n.filename)}</div>
         </div>
-        ${item.has_screenshot ? `<button type="button" class="btn xs" data-open-frame="${esc(item.event_id)}">看原画面</button>` : ""}
-      </div>`
+        <span class="ws-arrow">→</span>
+      </li>`
     )
     .join("");
 }
 
-async function refreshTimeline() {
-  const data = await apiFetch("/api/timeline?limit=25").then((r) => r.json()).catch(() => null);
-  if (data && Array.isArray(data.items)) {
-    timelineItems = data.items;
-    renderTimeline();
-  }
+function openNoteReader(note) {
+  activeNote = note;
+  noteEditing = false;
+  el("notesListPane").classList.add("hidden");
+  el("noteReaderPane").classList.remove("hidden");
+  el("notePreview").innerHTML = renderMarkdownPreview(note.content);
+  el("notePreview").classList.remove("hidden");
+  el("noteEditor").value = note.content || "";
+  el("noteEditor").classList.add("hidden");
+  el("toggleNoteEditBtn").textContent = "编辑";
+  el("saveNoteBtn").classList.add("hidden");
 }
 
-el("timelineList").addEventListener("click", async (e) => {
-  const evId = e.target.getAttribute("data-open-frame");
-  if (!evId) return;
-  const snap = await apiFetch(`/api/timeline/${encodeURIComponent(evId)}/screenshot`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (snap?.image_b64) {
-    showFrameModal(
-      `${snap.clock || ""} · ${snap.app_hint || "屏幕画面"}`,
-      snap.summary || snap.window_title || "",
-      snap.image_b64
-    );
+async function refreshNotes() {
+  const data = await apiFetch("/api/notes").then((r) => r.json()).catch(() => ({ items: [] }));
+  notesItems = Array.isArray(data.items) ? data.items : [];
+  renderNotesList();
+}
+
+el("compileNoteBtn").onclick = async () => {
+  const toast = el("compileToast");
+  toast.textContent = "正在从本轮画面整理笔记…";
+  const res = await apiFetch("/api/notes/compile", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ goal_title: el("goalInput").value.trim() || curState.daily_goal || "" }),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (res?.note) {
+    notesItems = res.items || notesItems;
+    renderNotesList();
+    toast.textContent = `已生成 ${res.note.filename}`;
+    setTimeout(() => { toast.textContent = ""; }, 2500);
+    openNoteReader(res.note);
+  } else {
+    toast.textContent = "整理失败，请稍后再试";
   }
+};
+
+el("openNotesDirBtn").onclick = () => window.codeskElectron?.openNotesFolder?.();
+
+el("notesList").addEventListener("click", (e) => {
+  const row = e.target.closest("[data-note-slug]");
+  if (!row) return;
+  const slug = row.getAttribute("data-note-slug");
+  const found = notesItems.find((n) => n.slug === slug);
+  if (found) openNoteReader(found);
 });
 
-// -- Grounded Chat Stream --
-function renderStream() {
+el("backNotesBtn").onclick = () => {
+  el("noteReaderPane").classList.add("hidden");
+  el("notesListPane").classList.remove("hidden");
+  activeNote = null;
+};
+
+el("toggleNoteEditBtn").onclick = () => {
+  if (!activeNote) return;
+  noteEditing = !noteEditing;
+  el("notePreview").classList.toggle("hidden", noteEditing);
+  el("noteEditor").classList.toggle("hidden", !noteEditing);
+  el("saveNoteBtn").classList.toggle("hidden", !noteEditing);
+  el("toggleNoteEditBtn").textContent = noteEditing ? "预览" : "编辑";
+  if (!noteEditing) {
+    el("notePreview").innerHTML = renderMarkdownPreview(el("noteEditor").value);
+  }
+};
+
+el("saveNoteBtn").onclick = async () => {
+  if (!activeNote) return;
+  const content = el("noteEditor").value;
+  const res = await apiFetch(`/api/notes/${encodeURIComponent(activeNote.slug)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content }),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (res?.note) {
+    notesItems = res.items || notesItems;
+    renderNotesList();
+    openNoteReader(res.note);
+  }
+};
+
+el("deleteNoteBtn").onclick = async () => {
+  if (!activeNote) return;
+  const res = await apiFetch(`/api/notes/${encodeURIComponent(activeNote.slug)}`, { method: "DELETE" })
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  if (res) {
+    notesItems = res.items || [];
+    renderNotesList();
+    el("noteReaderPane").classList.add("hidden");
+    el("notesListPane").classList.remove("hidden");
+    activeNote = null;
+  }
+};
+
+el("notePreview").addEventListener("click", (e) => {
+  const img = e.target.closest("[data-note-img]");
+  if (!img) return;
+  showFrameModal(img.getAttribute("data-note-alt") || "笔记截图", "", img.getAttribute("data-note-img"));
+});
+
+// -- Tab 3: Chat with Source Frames --
+function renderChat() {
   const box = el("chatStream");
   const chats = curState.chat_history || [];
   if (!chats.length) {
-    box.innerHTML = `
-      <div class="msg assistant">
-        <div class="msg-meta">🐾 CoDesk · 桌面陪伴</div>
-        设定本轮目标并加入用得到的材料后，点击左下角「开始陪伴」。卡住时直接提问，我会优先围绕你的目标与白名单材料给出能接着做的下一步。
-      </div>`;
+    box.innerHTML = `<div class="msg assistant">直接问眼下这件事吧，比如「刚才那页 PPT 的 95% 是什么意思？」，回答会附上对应的来源画面。</div>`;
     return;
   }
   box.innerHTML = chats
-    .map((m, idx) => {
+    .map((m) => {
       const isUser = m.role === "user";
-      const condLabel = m.experiment_condition === "screen_only" ? "仅看屏对照" : "目标+材料";
-      return `
-        <div class="msg ${isUser ? "user" : "assistant"}">
-          ${!isUser ? `<div class="msg-meta">🐾 CoDesk <span class="cond-pill">${condLabel}</span></div>` : ""}
-          <div class="msg-text">${esc(m.text || m.content || "")}</div>
-          ${!isUser ? `<div class="msg-actions"><button type="button" class="btn xs" data-save-kb="${idx}">存为个人知识</button></div>` : ""}
-        </div>`;
+      const frames = !isUser && Array.isArray(m.selected_frames) ? m.selected_frames.filter((f) => f && f.event_id) : [];
+      const chips = frames.length
+        ? `<div class="msg-sources">${frames
+            .map(
+              (f) => `<button type="button" class="source-chip" data-src-event="${esc(f.event_id)}">🖼 ${esc(f.clock || "")} ${esc(f.app || "来源画面")}</button>`
+            )
+            .join("")}</div>`
+        : "";
+      return `<div class="msg ${isUser ? "user" : "assistant"}">${esc(m.text || m.content || "")}${chips}</div>`;
     })
     .join("");
-  const sc = el("streamScroll");
-  sc.scrollTop = sc.scrollHeight;
+  box.scrollTop = box.scrollHeight;
 }
 
 el("chatStream").addEventListener("click", (e) => {
-  const idxStr = e.target.getAttribute("data-save-kb");
-  if (idxStr === null) return;
-  const idx = Number(idxStr);
-  const msg = (curState.chat_history || [])[idx];
-  if (!msg) return;
-  const prevUser = idx > 0 ? (curState.chat_history || [])[idx - 1] : null;
-  openKnowledgeModal({
-    item_id: "",
-    title: prevUser && prevUser.role === "user" ? (prevUser.text || "").slice(0, 48) : (curState.daily_goal || "可复用方法"),
-    method_text: msg.text || msg.content || "",
-    condition_text: "",
-    source_ref: curState.daily_goal ? `目标「${curState.daily_goal}」当前对话` : "当前会话",
-  });
-});
-
-// -- Personal Knowledge CRUD --
-function openKnowledgeModal(item = null) {
-  el("knowledgeModalTitle").textContent = item?.item_id ? "编辑个人知识" : "保存可复用个人知识";
-  el("kbEditId").value = item?.item_id || "";
-  el("kbTitleInput").value = item?.title || "";
-  el("kbMethodInput").value = item?.method_text || "";
-  el("kbConditionInput").value = item?.condition_text || "";
-  el("kbSourceInput").value = item?.source_ref || "";
-  openModal("knowledgeModal");
-}
-
-function renderKnowledge() {
-  const grid = el("knowledgeGrid");
-  el("kbCountBadge").textContent = knowledgeItems.length ? String(knowledgeItems.length) : "";
-  if (!knowledgeItems.length) {
-    grid.innerHTML = `<div class="empty-card">还没有保存长期个人知识。只有确认以后还能复用的判断方法或排错步骤才值得记下来，一轮结束也可以不新增。</div>`;
-    return;
-  }
-  grid.innerHTML = knowledgeItems
-    .map(
-      (k) => `
-      <article class="kb-card">
-        <div class="kb-card-head">
-          <h3>${esc(k.title)}</h3>
-          <div class="kb-card-actions">
-            <button type="button" class="btn xs" data-kb-edit="${esc(k.item_id)}">编辑</button>
-            <button type="button" class="btn xs danger" data-kb-del="${esc(k.item_id)}">删除</button>
-          </div>
-        </div>
-        <div class="kb-method">${esc(k.method_text)}</div>
-        <div class="kb-meta-row">
-          ${k.condition_text ? `<span><strong>适用条件：</strong>${esc(k.condition_text)}</span>` : ""}
-          ${k.source_ref ? `<span><strong>来源：</strong>${esc(k.source_ref)}</span>` : ""}
-          ${k.goal_title ? `<span><strong>目标：</strong>${esc(k.goal_title)}</span>` : ""}
-        </div>
-      </article>`
-    )
-    .join("");
-}
-
-async function refreshKnowledge() {
-  const data = await apiFetch("/api/knowledge").then((r) => r.json()).catch(() => null);
-  if (data && Array.isArray(data.items)) {
-    knowledgeItems = data.items;
-    renderKnowledge();
-  }
-}
-
-el("newKnowledgeBtn").onclick = () => openKnowledgeModal(null);
-
-el("knowledgeForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const editId = el("kbEditId").value.trim();
-  const payload = {
-    title: el("kbTitleInput").value.trim(),
-    method_text: el("kbMethodInput").value.trim(),
-    condition_text: el("kbConditionInput").value.trim(),
-    source_ref: el("kbSourceInput").value.trim(),
-  };
-  if (!payload.title || !payload.method_text) return;
-  const endpoint = editId ? `/api/knowledge/${encodeURIComponent(editId)}` : "/api/knowledge";
-  const method = editId ? "PUT" : "POST";
-  const res = await apiFetch(endpoint, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (res?.items) {
-    knowledgeItems = res.items;
-    renderKnowledge();
-    closeModal("knowledgeModal");
-  }
-};
-
-el("knowledgeGrid").addEventListener("click", async (e) => {
-  const editId = e.target.getAttribute("data-kb-edit");
-  if (editId) {
-    const found = knowledgeItems.find((x) => x.item_id === editId);
-    if (found) openKnowledgeModal(found);
-    return;
-  }
-  const delId = e.target.getAttribute("data-kb-del");
-  if (delId) {
-    const res = await apiFetch(`/api/knowledge/${encodeURIComponent(delId)}`, { method: "DELETE" })
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
-    if (res?.items) {
-      knowledgeItems = res.items;
-      renderKnowledge();
-    }
-  }
-});
-
-// -- R&D Debug Runs --
-function renderDebugRuns() {
-  const box = el("debugRunsList");
-  if (!debugRuns.length) {
-    box.innerHTML = `<div class="empty-hint">暂无调试记录。发起一次对话后，这里会记录选中的截图原因、使用的白名单材料、提示词版本与模型输出。</div>`;
-    return;
-  }
-  box.innerHTML = debugRuns
-    .map((r) => {
-      const p = r.payload || {};
-      const frames = Array.isArray(p.selected_frames) ? p.selected_frames : [];
-      const mats = Array.isArray(p.used_materials) ? p.used_materials : [];
-      const kbs = Array.isArray(p.used_knowledge) ? p.used_knowledge : [];
-      return `
-        <details class="debug-run">
-          <summary>
-            <span class="dbg-clock">${esc(r.clock)}</span>
-            <span class="cond-pill">${r.experiment_condition === "screen_only" ? "仅看屏对照" : "目标+材料"}</span>
-            <span class="dbg-ver">${esc(r.prompt_version)}</span>
-            <span class="dbg-q">${esc((r.user_question || "").slice(0, 60))}</span>
-          </summary>
-          <div class="dbg-body">
-            <div><strong>选用画面 (${frames.length})：</strong>${frames.map((f) => `${esc(f.clock || "")} ${esc(f.app || "")} [${esc(f.reason || "")}, Δ=${f.diff_score ?? 0}]`).join("；") || "无"}</div>
-            <div><strong>参考材料 (${mats.length})：</strong>${mats.map((m) => esc(m.label || m.url)).join("、") || "无"}</div>
-            <div><strong>命中个人知识 (${kbs.length})：</strong>${kbs.map((k) => esc(k.title)).join("、") || "无"}</div>
-            <div><strong>模型输出：</strong>${esc(r.model_output || "")}</div>
-          </div>
-        </details>`;
-    })
-    .join("");
-}
-
-async function refreshDebugRuns() {
-  const data = await apiFetch("/api/debug/runs?limit=30").then((r) => r.json()).catch(() => null);
-  if (data && Array.isArray(data.items)) {
-    debugRuns = data.items;
-    renderDebugRuns();
-  }
-}
-
-el("refreshDebugBtn").onclick = () => refreshDebugRuns();
-el("clearDebugBtn").onclick = async () => {
-  await apiFetch("/api/debug/runs", { method: "DELETE" });
-  debugRuns = [];
-  renderDebugRuns();
-};
-
-// -- A/B Experiment Condition Switch --
-function renderCondition(cond) {
-  const resolved = cond === "screen_only" ? "screen_only" : "goal_and_materials";
-  document.querySelectorAll("#conditionToggle .ab-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.cond === resolved);
-  });
-}
-
-el("conditionToggle").addEventListener("click", async (e) => {
-  const btn = e.target.closest(".ab-btn");
+  const btn = e.target.closest("[data-src-event]");
   if (!btn) return;
-  const cond = btn.dataset.cond;
-  const res = await apiFetch("/api/experiment/condition", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ condition: cond }),
-  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (res?.experiment_condition) {
-    curState.experiment_condition = res.experiment_condition;
-    renderCondition(res.experiment_condition);
-  }
+  openEventFrame(btn.getAttribute("data-src-event"));
 });
-
-// -- Apply Hub State --
-function applyState(st) {
-  if (!st) return;
-  curState = st;
-  const status = st.session_status || "idle";
-  const running = status === "active" || status === "paused";
-  const paused = status === "paused";
-
-  syncedActiveSec = Number(st.active_sec || 0);
-  syncedAtMs = Date.now();
-  updateLiveTimer();
-
-  const badge = el("liveBadge");
-  badge.className = "live-badge" + (status === "active" ? " active" : paused ? " paused" : "");
-  el("liveText").textContent = status === "active" ? "陪伴中" : paused ? "已暂停" : "待机";
-
-  const btn = el("sessionBtn");
-  btn.textContent = running ? "结束本轮" : "开始陪伴";
-  btn.className = running ? "btn danger full" : "btn primary full";
-
-  const pBtn = el("pauseBtn");
-  pBtn.classList.toggle("hidden", !running);
-  pBtn.textContent = paused ? "继续看屏" : "暂停看屏";
-
-  const goalStr = typeof st.daily_goal === "string" ? st.daily_goal : st.daily_goal?.title || "";
-  if (goalStr && document.activeElement !== el("goalInput") && !el("goalInput").value) {
-    el("goalInput").value = goalStr;
-  }
-  renderCondition(st.experiment_condition || "goal_and_materials");
-  if (st.materials) renderMaterials(st.materials);
-  if (typeof st.personal_knowledge_count === "number") {
-    el("kbCountBadge").textContent = st.personal_knowledge_count ? String(st.personal_knowledge_count) : "";
-  }
-  renderStream();
-}
-
-async function refreshPermissionBanner() {
-  const nativePerm = await (window.codeskElectron?.getScreenPermission?.().catch(() => null) || Promise.resolve(null));
-  const granted = nativePerm ? Boolean(nativePerm.granted) : true;
-  el("permAlert").classList.toggle("hidden", granted);
-}
-
-async function refreshSettings() {
-  const st = await apiFetch("/api/settings").then((r) => r.json()).catch(() => null);
-  if (!st) return;
-  el("visionModelInput").value = st.vision?.model || "qwen3-vl-plus";
-  el("chatModelInput").value = st.chat?.model || "qwen-plus";
-  if (st.chat?.api_key_set) {
-    el("apiKeyInput").placeholder = `已配置 (${st.chat.api_key_masked})，留空沿用`;
-  }
-}
 
 async function sendChat(text) {
   const clean = (text || "").trim();
@@ -524,69 +493,12 @@ async function sendChat(text) {
     });
     const st = await apiFetch("/api/state").then((r) => r.json());
     applyState(st);
-    refreshTimeline();
   } finally {
     sending = false;
     el("sendBtn").disabled = false;
     el("chatInput").focus();
   }
 }
-
-// Navigation
-document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
-    btn.classList.add("active");
-    const target = btn.dataset.view;
-    el(`view-${target}`).classList.add("active");
-    if (target === "knowledge") refreshKnowledge();
-    if (target === "settings") {
-      refreshSettings();
-      refreshDebugRuns();
-    }
-  };
-});
-
-el("openPermBtn").onclick = () => window.codeskElectron?.openScreenSettings?.();
-
-el("sessionBtn").onclick = async () => {
-  const status = curState.session_status || "idle";
-  if (status === "active" || status === "paused") {
-    await apiFetch("/api/session/end", { method: "POST" });
-  } else {
-    const goal = el("goalInput").value.trim() || "本轮工作";
-    await apiFetch("/api/session/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ goal, strategy: "auto", capture_mode: "pixel_plus_ax" }),
-    });
-  }
-  const st = await apiFetch("/api/state").then((r) => r.json());
-  applyState(st);
-  refreshTimeline();
-};
-
-el("pauseBtn").onclick = async () => {
-  const ep = curState.session_status === "paused" ? "/api/session/resume" : "/api/session/pause";
-  await apiFetch(ep, { method: "POST" });
-  const st = await apiFetch("/api/state").then((r) => r.json());
-  applyState(st);
-};
-
-el("goalForm").onsubmit = async (e) => {
-  e.preventDefault();
-  const title = el("goalInput").value.trim();
-  if (!title) return;
-  const response = await apiFetch("/api/goal", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, target_minutes: 60 }),
-  });
-  if (!response.ok) return;
-  applyState(await apiFetch("/api/state").then((r) => r.json()));
-  refreshMaterials();
-};
 
 el("chatForm").onsubmit = (e) => {
   e.preventDefault();
@@ -599,9 +511,63 @@ el("chatInput").addEventListener("keydown", (e) => {
   }
 });
 el("quickPrompts").addEventListener("click", (e) => {
-  const prompt = e.target.getAttribute("data-prompt");
-  if (prompt) sendChat(prompt);
+  const p = e.target.getAttribute("data-prompt");
+  if (p) sendChat(p);
 });
+
+// -- Tab 4: Settings & Advanced --
+async function toggleCaptureStartPause() {
+  const status = curState.session_status || "idle";
+  if (status === "active") {
+    await apiFetch("/api/session/pause", { method: "POST" });
+  } else if (status === "paused") {
+    await apiFetch("/api/session/resume", { method: "POST" });
+  } else {
+    const goal = el("goalInput").value.trim() || curState.daily_goal || "当前任务";
+    const captureMode = el("captureScopeSelect").value || "pixel_plus_ax";
+    await apiFetch("/api/session/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ goal, strategy: "auto", capture_mode: captureMode }),
+    });
+  }
+  const st = await apiFetch("/api/state").then((r) => r.json());
+  applyState(st);
+}
+
+el("statusPill").onclick = () => toggleCaptureStartPause();
+el("pauseResumeBtn").onclick = () => toggleCaptureStartPause();
+el("endSessionBtn").onclick = async () => {
+  await apiFetch("/api/session/end", { method: "POST" });
+  const st = await apiFetch("/api/state").then((r) => r.json());
+  applyState(st);
+};
+el("hidePetBtn").onclick = () => window.codeskElectron?.setPetVisible?.(false);
+el("closeBubbleBtn").onclick = () => window.codeskElectron?.closePanel?.();
+el("openPermBtn").onclick = () => window.codeskElectron?.openScreenSettings?.();
+
+el("redactBtn").onclick = async () => {
+  const mins = Math.max(1, Math.min(120, Number(el("redactMinutes").value || 5)));
+  await apiFetch("/api/privacy/redact", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ window_minutes: mins, reason: "user_privacy_purge" }),
+  });
+  el("redactToast").textContent = `已删除最近 ${mins} 分钟记录`;
+  setTimeout(() => { el("redactToast").textContent = ""; }, 2800);
+  const st = await apiFetch("/api/state").then((r) => r.json());
+  applyState(st);
+};
+
+async function refreshSettings() {
+  const st = await apiFetch("/api/settings").then((r) => r.json()).catch(() => null);
+  if (!st) return;
+  el("visionModelInput").value = st.vision?.model || "qwen3-vl-plus";
+  el("chatModelInput").value = st.chat?.model || "qwen-plus";
+  if (st.chat?.api_key_set) {
+    el("apiKeyInput").placeholder = `已配置 (${st.chat.api_key_masked})，留空沿用`;
+  }
+}
 
 el("settingsForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -621,33 +587,135 @@ el("settingsForm").onsubmit = async (e) => {
   });
   el("apiKeyInput").value = "";
   el("saveToast").textContent = "已保存";
-  setTimeout(() => { el("saveToast").textContent = ""; }, 2500);
+  setTimeout(() => { el("saveToast").textContent = ""; }, 2000);
   refreshSettings();
 };
 
-el("redactBtn").onclick = async () => {
-  const mins = Math.max(1, Math.min(120, Number(el("redactMinutes").value || 5)));
-  await apiFetch("/api/privacy/redact", {
+function renderCondition(cond) {
+  const resolved = cond === "screen_only" ? "screen_only" : "goal_and_materials";
+  document.querySelectorAll("#conditionToggle .ab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.cond === resolved);
+  });
+}
+
+el("conditionToggle").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".ab-btn");
+  if (!btn) return;
+  const res = await apiFetch("/api/experiment/condition", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ window_minutes: mins, reason: "user_privacy_purge" }),
-  });
-  el("redactToast").textContent = `已彻底清除最近 ${mins} 分钟记录`;
-  setTimeout(() => { el("redactToast").textContent = ""; }, 3000);
-  const st = await apiFetch("/api/state").then((r) => r.json());
-  applyState(st);
-  refreshTimeline();
+    body: JSON.stringify({ condition: btn.dataset.cond }),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (res?.experiment_condition) {
+    curState.experiment_condition = res.experiment_condition;
+    renderCondition(res.experiment_condition);
+  }
+});
+
+async function refreshDebugRuns() {
+  const data = await apiFetch("/api/debug/runs?limit=15").then((r) => r.json()).catch(() => ({ items: [] }));
+  const items = Array.isArray(data.items) ? data.items : [];
+  const box = el("debugRunsList");
+  if (!items.length) {
+    box.innerHTML = `<div class="setting-sub">暂无调试记录</div>`;
+    return;
+  }
+  box.innerHTML = items
+    .map(
+      (r) => `
+      <div class="debug-item">
+        <div><strong>${esc(r.clock)}</strong> · ${r.experiment_condition === "screen_only" ? "仅看屏" : "目标+材料"} · ${esc(r.prompt_version)}</div>
+        <div>问：${esc((r.user_question || "").slice(0, 48))}</div>
+      </div>`
+    )
+    .join("");
+}
+el("refreshDebugBtn").onclick = () => refreshDebugRuns();
+el("clearDebugBtn").onclick = async () => {
+  await apiFetch("/api/debug/runs", { method: "DELETE" });
   refreshDebugRuns();
 };
+
+// -- Goal Submit & Bottom 4-Tab Nav --
+el("goalForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const title = el("goalInput").value.trim();
+  if (!title) return;
+  el("goalInput").blur();
+  await apiFetch("/api/goal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, target_minutes: 60 }),
+  });
+  const st = await apiFetch("/api/state").then((r) => r.json());
+  applyState(st);
+  refreshMaterials();
+};
+
+document.querySelectorAll(".nav-tab").forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    btn.classList.add("active");
+    const target = btn.dataset.view;
+    el(`view-${target}`).classList.add("active");
+    if (target === "workspace") refreshMaterials();
+    if (target === "knowledge") refreshNotes();
+    if (target === "settings") {
+      refreshSettings();
+      refreshDebugRuns();
+    }
+  };
+});
+
+// -- Apply Hub State --
+function applyState(st) {
+  if (!st) return;
+  curState = st;
+  const status = st.session_status || "idle";
+  const running = status === "active" || status === "paused";
+  const paused = status === "paused";
+
+  syncedActiveSec = Number(st.active_sec || 0);
+  syncedAtMs = Date.now();
+  updateLiveTimer();
+
+  const pill = el("statusPill");
+  pill.className = "status-pill" + (status === "active" ? " active" : paused ? " paused" : "");
+  el("statusText").textContent = status === "active" ? "看屏中" : paused ? "已暂停" : "待机";
+
+  el("pauseResumeBtn").textContent = status === "active" ? "暂停看屏" : paused ? "继续看屏" : "开始看屏";
+  el("endSessionBtn").classList.toggle("hidden", !running);
+  if (st.capture_mode) el("captureScopeSelect").value = st.capture_mode;
+
+  const goalStr = typeof st.daily_goal === "string" ? st.daily_goal : st.daily_goal?.title || "";
+  if (goalStr && document.activeElement !== el("goalInput")) {
+    el("goalInput").value = goalStr;
+  }
+
+  renderCondition(st.experiment_condition || "goal_and_materials");
+  if (st.materials) renderMaterials(st.materials);
+  renderChat();
+}
+
+async function refreshPermissionBanner() {
+  const nativePerm = await (window.codeskElectron?.getScreenPermission?.().catch(() => null) || Promise.resolve(null));
+  const granted = nativePerm ? Boolean(nativePerm.granted) : true;
+  el("permAlert").classList.toggle("hidden", granted);
+}
 
 async function init() {
   baseUrl = (await window.codeskElectron?.getBackendUrl()) || "http://127.0.0.1:8895";
   authToken = (await window.codeskElectron?.getBackendToken?.()) || "";
   const st = await apiFetch("/api/state").then((r) => r.json()).catch(() => null);
   if (st) applyState(st);
-  refreshTimeline();
-  refreshKnowledge();
+  refreshNotes();
   refreshPermissionBanner();
+
+  window.codeskElectron?.onPanelOpen?.(() => {
+    refreshMaterials();
+    refreshPermissionBanner();
+  });
 
   const wsUrl = baseUrl.replace(/^http/, "ws") + `/ws/live?token=${encodeURIComponent(authToken)}`;
   function openWS() {
@@ -658,20 +726,17 @@ async function init() {
         if (msg.type === "state") applyState(msg.data);
         else if (msg.type === "materials") renderMaterials(msg.data);
         else if (msg.type === "material_candidate") refreshMaterials();
-        else if (msg.type === "knowledge" && msg.data?.items) {
-          knowledgeItems = msg.data.items;
-          renderKnowledge();
-        } else if (msg.type === "trace" || msg.type === "pet_state" || msg.type === "chat") {
-          refreshTimeline();
+        else if (msg.type === "notes" && msg.data?.items) {
+          notesItems = msg.data.items;
+          renderNotesList();
+        } else if (msg.type === "chat") {
+          apiFetch("/api/state").then((r) => r.json()).then(applyState).catch(() => {});
         }
       } catch (_) {}
     };
     ws.onclose = () => setTimeout(openWS, 2000);
   }
   openWS();
-  setInterval(() => {
-    if (curState.session_status === "active") refreshTimeline();
-  }, 5000);
 }
 
 init();

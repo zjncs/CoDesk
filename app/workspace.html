@@ -7,233 +7,218 @@
   <link rel="stylesheet" href="workspace.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Left Sidebar: Goal Materials Whitelist + Candidates + A/B Switch -->
-    <aside class="sidebar">
-      <div class="drag-spacer"></div>
-      <div class="brand">
-        <span class="brand-name">CoDesk</span>
-        <span id="liveBadge" class="live-badge"><span class="dot"></span><span id="liveText">待机</span></span>
-      </div>
-
-      <nav class="nav">
-        <button class="nav-item active" data-view="companion">
-          <span class="nav-icon">💬</span><span>当前陪伴</span>
-        </button>
-        <button class="nav-item" data-view="knowledge">
-          <span class="nav-icon">📚</span><span>个人知识 <span id="kbCountBadge" class="mini-badge"></span></span>
-        </button>
-        <button class="nav-item" data-view="settings">
-          <span class="nav-icon">⚙️</span><span>设置与调试</span>
-        </button>
-      </nav>
-
-      <!-- Whitelist & Goal Materials -->
-      <details id="goalMaterials" class="goal-materials" open>
-        <summary>本轮材料白名单 <span id="materialCount" class="mini-badge"></span></summary>
-        <p id="materialHint" class="material-hint">助手给建议时优先参考这些材料，不会封锁其他应用。</p>
-        <ul id="materialList" class="material-list"></ul>
-
-        <!-- Newly discovered candidate materials -->
-        <div id="candidateWrap" class="candidate-wrap hidden">
-          <div class="candidate-title">新打开的候选材料</div>
-          <ul id="candidateList" class="candidate-list"></ul>
-        </div>
-
-        <form id="materialForm" class="material-form">
-          <input id="materialUrl" type="text" placeholder="添加网址或资料链接…" aria-label="网页链接" maxlength="4096" required />
-          <input id="materialTitle" type="text" placeholder="名称（可选，如：统计讲义）" aria-label="材料名称" maxlength="100" />
-          <button type="submit" class="btn small">加入白名单</button>
+  <div class="bubble-stage">
+    <div class="bubble-card">
+      <!-- Header: Current Goal + Live Status Pill -->
+      <header class="bubble-header">
+        <form id="goalForm" class="goal-inline">
+          <input id="goalInput" type="text" placeholder="写下当前目标（如：上统计课）" maxlength="80" />
         </form>
-        <p id="materialFeedback" class="material-hint" role="status"></p>
-      </details>
-
-      <!-- A/B Experiment Mode Toggle (Identical Model & UI) -->
-      <div class="ab-box">
-        <div class="ab-label">研究对照模式</div>
-        <div class="ab-toggle" id="conditionToggle">
-          <button type="button" class="ab-btn active" data-cond="goal_and_materials">目标+材料</button>
-          <button type="button" class="ab-btn" data-cond="screen_only">仅看屏对照</button>
+        <div class="header-right">
+          <button type="button" id="statusPill" class="status-pill" title="点击开始或暂停看屏">
+            <span class="dot"></span><span id="statusText">待机</span>
+          </button>
+          <button type="button" id="closeBubbleBtn" class="icon-close" title="收起气泡">✕</button>
         </div>
+      </header>
+
+      <div id="permAlert" class="perm-alert hidden">
+        <span>需要录屏权限才能看屏</span>
+        <button type="button" id="openPermBtn" class="btn xs">去授权</button>
       </div>
 
-      <div class="sidebar-footer">
-        <div class="timer-row">
-          <span class="timer-lbl">本轮时长</span>
-          <span id="timerLabel" class="timer-val">00:00</span>
-        </div>
-        <button id="sessionBtn" class="btn primary full">开始陪伴</button>
-        <button id="pauseBtn" class="btn subtle full hidden">暂停看屏</button>
-      </div>
-    </aside>
+      <!-- Main Body -->
+      <main class="bubble-body">
+        <!-- Tab 1: 工作区 (Default) -->
+        <section id="view-workspace" class="view active">
+          <!-- Workspace Items List -->
+          <div id="workspaceMain">
+            <ul id="materialList" class="item-list"></ul>
 
-    <!-- Main Content Area -->
-    <main class="main-area">
-      <!-- View 1: Current Companion (Timeline + Grounded Chat) -->
-      <section id="view-companion" class="view active">
-        <div class="top-bar">
-          <form id="goalForm" class="goal-form">
-            <span class="goal-prefix">本轮目标</span>
-            <input id="goalInput" type="text" placeholder="写下这轮想做的事并回车（例如：上完这节统计课、排查登录报错）" />
-          </form>
-        </div>
+            <!-- Lightweight candidate strip when a new window opens -->
+            <div id="candidateWrap" class="candidate-wrap hidden">
+              <div class="section-label">新打开的窗口，要加入当前目标吗？</div>
+              <ul id="candidateList" class="candidate-list"></ul>
+            </div>
 
-        <div id="permAlert" class="perm-alert hidden">
-          <span>需要 macOS 录屏权限才能读取你选定的屏幕变化</span>
-          <button id="openPermBtn" class="btn small">打开系统设置</button>
-        </div>
+            <!-- Collapsible add-link row -->
+            <div class="add-row">
+              <button type="button" id="toggleAddLink" class="link-action">+ 添加网页链接</button>
+              <form id="materialForm" class="add-form hidden">
+                <input id="materialUrl" type="text" placeholder="粘贴网页链接…" maxlength="4096" required />
+                <div class="add-form-sub">
+                  <input id="materialTitle" type="text" placeholder="名称（可选）" maxlength="80" />
+                  <button type="submit" class="btn xs primary">加入</button>
+                </div>
+              </form>
+              <div id="materialFeedback" class="feedback-line"></div>
+            </div>
 
-        <div id="streamScroll" class="stream-scroll">
-          <div class="stream-inner">
-            <!-- Chronological Verifiable Screen Events -->
-            <details id="timelineDetails" class="timeline-card" open>
-              <summary class="timeline-head">
-                <span>屏幕关键变化（按时间排列）</span>
-                <span id="timelineCount" class="mini-badge">0</span>
-              </summary>
-              <div id="timelineList" class="timeline-list">
-                <div class="empty-hint">开启陪伴后，这里只记录画面上可核对的关键变化，每条都能点回原画面；静止画面不做思维推断。</div>
-              </div>
-            </details>
-
-            <!-- Grounded Conversation Stream -->
-            <div id="chatStream" class="chat-stream"></div>
+            <!-- Entry to Today's Branching Trajectory -->
+            <button type="button" id="openTrajectoryBtn" class="trajectory-entry">
+              <span>查看今日轨迹</span>
+              <span class="arrow">→</span>
+            </button>
           </div>
-        </div>
 
-        <div class="composer-wrap">
-          <div class="quick-prompts" id="quickPrompts">
-            <button class="chip" data-prompt="我现在卡住了，结合刚才的画面和材料，下一步该先做什么？">下一步做什么？</button>
-            <button class="chip" data-prompt="帮我接一下刚才中断的地方，不需要我重讲背景">帮我接上刚才进度</button>
-            <button class="chip" data-prompt="这一轮有哪些值得长期保留的判断方法或排错步骤？如果没有就说不用记">提炼可复用方法</button>
+          <!-- Expanded Branching Trajectory View -->
+          <div id="trajectoryPane" class="trajectory-pane hidden">
+            <div class="sub-head">
+              <button type="button" id="backWorkspaceBtn" class="back-btn">← 返回工作区</button>
+              <span class="sub-title">今日轨迹</span>
+            </div>
+            <div id="trajectoryFlow" class="trajectory-flow"></div>
           </div>
-          <form id="chatForm" class="composer">
-            <textarea id="chatInput" rows="1" placeholder="直接提问…（Enter 发送，Shift+Enter 换行）"></textarea>
-            <button type="submit" id="sendBtn" class="send-btn">发送</button>
-          </form>
-        </div>
-      </section>
+        </section>
 
-      <!-- View 2: Confirmed Reusable Personal Knowledge -->
-      <section id="view-knowledge" class="view">
-        <div class="view-header">
-          <div>
-            <h2>个人知识（长期可复用）</h2>
-            <p class="sub">只保留你确认过、以后还能用的判断方法或排错步骤，并附可核对来源。一轮结束也可以不新增知识。</p>
+        <!-- Tab 2: 知识库 (Portable Illustrated Markdown Notes) -->
+        <section id="view-knowledge" class="view">
+          <div id="notesListPane">
+            <div class="kb-toolbar">
+              <button type="button" id="compileNoteBtn" class="btn sm primary">整理本节课</button>
+              <button type="button" id="openNotesDirBtn" class="btn sm">打开文件夹</button>
+            </div>
+            <div id="compileToast" class="feedback-line"></div>
+            <ul id="notesList" class="notes-list"></ul>
           </div>
-          <button id="newKnowledgeBtn" class="btn primary">+ 新增知识</button>
-        </div>
-        <div id="knowledgeGrid" class="knowledge-grid"></div>
-      </section>
 
-      <!-- View 3: Settings, Privacy & R&D Debug Runs -->
-      <section id="view-settings" class="view">
-        <div class="view-header">
-          <div>
-            <h2>设置、隐私与研发调试</h2>
-            <p class="sub">配置模型、删除指定时间段的屏幕与调试记录，或核查每次问答选用了哪些截图、材料与提示词版本。</p>
+          <div id="noteReaderPane" class="note-reader hidden">
+            <div class="sub-head">
+              <button type="button" id="backNotesBtn" class="back-btn">← 返回列表</button>
+              <div class="note-mode-actions">
+                <button type="button" id="toggleNoteEditBtn" class="btn xs">编辑</button>
+                <button type="button" id="saveNoteBtn" class="btn xs primary hidden">保存</button>
+                <button type="button" id="deleteNoteBtn" class="btn xs danger">删除</button>
+              </div>
+            </div>
+            <div id="notePreview" class="note-preview"></div>
+            <textarea id="noteEditor" class="note-editor hidden"></textarea>
           </div>
-        </div>
+        </section>
 
-        <div class="settings-wrap">
-          <div class="setting-card">
-            <h3>模型配置</h3>
-            <form id="settingsForm" class="form-stack">
-              <div class="field">
-                <label>视觉模型（画面变化理解）</label>
-                <input id="visionModelInput" type="text" placeholder="qwen3-vl-plus" />
-              </div>
-              <div class="field">
-                <label>对话模型</label>
-                <input id="chatModelInput" type="text" placeholder="qwen-plus" />
-              </div>
-              <div class="field">
-                <label>API Key（留空沿用已有配置）</label>
-                <input id="apiKeyInput" type="password" placeholder="留空沿用已有配置" />
-              </div>
-              <div class="form-actions">
-                <button type="submit" class="btn primary">保存配置</button>
-                <span id="saveToast" class="toast"></span>
-              </div>
+        <!-- Tab 3: 聊天 -->
+        <section id="view-chat" class="view">
+          <div id="chatStream" class="chat-stream"></div>
+          <div class="chat-composer-wrap">
+            <div id="quickPrompts" class="quick-row">
+              <button type="button" class="chip" data-prompt="刚才那页画面里的重点是什么意思？">刚才那页重点？</button>
+              <button type="button" class="chip" data-prompt="帮我接一下刚才做到哪一步了">接上刚才进度</button>
+            </div>
+            <form id="chatForm" class="chat-form">
+              <textarea id="chatInput" rows="1" placeholder="问眼下这件事…"></textarea>
+              <button type="submit" id="sendBtn" class="btn sm primary">发送</button>
             </form>
           </div>
+        </section>
 
-          <div class="setting-card">
-            <h3>隐私擦除</h3>
-            <p class="card-desc">删除最近一段时间的本地画面记录、派生内容及对应调试记录，不留残留。</p>
+        <!-- Tab 4: 设置 -->
+        <section id="view-settings" class="view">
+          <div class="setting-group">
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">看屏状态</div>
+                <div class="setting-sub" id="settingTimerText">本轮 00:00</div>
+              </div>
+              <div class="row-btns">
+                <button type="button" id="pauseResumeBtn" class="btn sm">开始看屏</button>
+                <button type="button" id="endSessionBtn" class="btn sm danger hidden">结束本轮</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">采集范围</div>
+                <div class="setting-sub">仅在开启看屏后读取</div>
+              </div>
+              <select id="captureScopeSelect" class="select-sm">
+                <option value="pixel_plus_ax">画面 + 窗口标题</option>
+                <option value="pixel_only">仅当前画面</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">桌面宠物</div>
+                <div class="setting-sub">隐藏后可在顶部菜单栏 🐾 找回</div>
+              </div>
+              <button type="button" id="hidePetBtn" class="btn sm">隐藏桌宠</button>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-title">记录保留与删除</div>
+            <div class="setting-sub">彻底删除最近一段时间的本地画面与派生记录</div>
             <div class="redact-row">
               <span>删除最近</span>
               <input id="redactMinutes" type="number" min="1" max="120" value="5" />
-              <span>分钟的记录</span>
-              <button id="redactBtn" class="btn danger">彻底删除</button>
-              <span id="redactToast" class="toast"></span>
+              <span>分钟</span>
+              <button type="button" id="redactBtn" class="btn sm danger">删除</button>
             </div>
+            <div id="redactToast" class="feedback-line"></div>
           </div>
 
-          <div class="setting-card">
-            <div class="debug-card-head">
-              <div>
-                <h3>研发调试记录</h3>
-                <p class="card-desc">记录每次问答选了哪些截图及原因、引用的白名单材料、命中的个人知识、提示词版本与输出。</p>
+          <!-- Collapsed Advanced: Model & A/B Study / Debug -->
+          <details class="advanced-box">
+            <summary>模型与研究设置（高级）</summary>
+            <form id="settingsForm" class="adv-form">
+              <label>视觉模型</label>
+              <input id="visionModelInput" type="text" placeholder="qwen3-vl-plus" />
+              <label>对话模型</label>
+              <input id="chatModelInput" type="text" placeholder="qwen-plus" />
+              <label>API Key（留空沿用）</label>
+              <input id="apiKeyInput" type="password" placeholder="留空沿用已有配置" />
+              <div class="adv-actions">
+                <button type="submit" class="btn xs primary">保存模型</button>
+                <span id="saveToast" class="feedback-line"></span>
               </div>
-              <div class="debug-actions">
-                <button id="refreshDebugBtn" class="btn small">刷新</button>
-                <button id="clearDebugBtn" class="btn small danger">清空调试记录</button>
+            </form>
+
+            <div class="ab-row">
+              <span class="setting-sub">研究对照模式</span>
+              <div class="ab-toggle" id="conditionToggle">
+                <button type="button" class="ab-btn active" data-cond="goal_and_materials">目标+材料</button>
+                <button type="button" class="ab-btn" data-cond="screen_only">仅看屏对照</button>
               </div>
             </div>
-            <div id="debugRunsList" class="debug-runs-list"></div>
-          </div>
-        </div>
-      </section>
-    </main>
+
+            <div class="debug-mini">
+              <div class="debug-mini-head">
+                <span class="setting-sub">研发调试记录</span>
+                <div>
+                  <button type="button" id="refreshDebugBtn" class="btn xs">刷新</button>
+                  <button type="button" id="clearDebugBtn" class="btn xs danger">清空</button>
+                </div>
+              </div>
+              <div id="debugRunsList" class="debug-list"></div>
+            </div>
+          </details>
+        </section>
+      </main>
+
+      <!-- Bottom 4-Tab Bar -->
+      <nav class="bubble-nav">
+        <button type="button" class="nav-tab active" data-view="workspace">工作区</button>
+        <button type="button" class="nav-tab" data-view="knowledge">知识库</button>
+        <button type="button" class="nav-tab" data-view="chat">聊天</button>
+        <button type="button" class="nav-tab" data-view="settings">设置</button>
+      </nav>
+    </div>
+
+    <!-- Downward Bubble Tail Pointing to Pet -->
+    <div class="bubble-tail" aria-hidden="true"></div>
   </div>
 
-  <!-- Original Screenshot Preview Modal -->
-  <div id="frameModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-backdrop" data-close-modal="frameModal"></div>
-    <div class="modal-dialog frame-dialog">
-      <div class="modal-head">
-        <span id="frameModalTitle" class="modal-title">原始画面</span>
-        <button type="button" class="icon-btn" data-close-modal="frameModal">✕</button>
+  <!-- Original Frame Lightbox Overlay -->
+  <div id="frameModal" class="frame-modal hidden" role="dialog" aria-modal="true">
+    <div class="frame-modal-card">
+      <div class="frame-modal-head">
+        <span id="frameModalTitle">原始画面</span>
+        <button type="button" id="closeFrameModal" class="icon-close">✕</button>
       </div>
-      <div id="frameModalMeta" class="modal-meta"></div>
-      <div class="frame-img-wrap">
+      <div id="frameModalMeta" class="frame-modal-meta"></div>
+      <div class="frame-modal-img-wrap">
         <img id="frameModalImg" alt="原始屏幕画面" />
       </div>
-    </div>
-  </div>
-
-  <!-- Personal Knowledge Editor Modal -->
-  <div id="knowledgeModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-backdrop" data-close-modal="knowledgeModal"></div>
-    <div class="modal-dialog">
-      <div class="modal-head">
-        <span id="knowledgeModalTitle" class="modal-title">保存可复用个人知识</span>
-        <button type="button" class="icon-btn" data-close-modal="knowledgeModal">✕</button>
-      </div>
-      <form id="knowledgeForm" class="form-stack">
-        <input id="kbEditId" type="hidden" />
-        <div class="field">
-          <label>标题（概念或问题）</label>
-          <input id="kbTitleInput" type="text" placeholder="例如：何时用 t 检验而不是 z 检验" required />
-        </div>
-        <div class="field">
-          <label>判断方法 / 验证过的排错步骤</label>
-          <textarea id="kbMethodInput" rows="4" placeholder="写下以后还能直接照着做的判断方法或步骤…" required></textarea>
-        </div>
-        <div class="field">
-          <label>适用条件</label>
-          <input id="kbConditionInput" type="text" placeholder="例如：总体方差未知且样本量较小（n < 30）" />
-        </div>
-        <div class="field">
-          <label>可核对来源（链接、讲义页码或本轮时间）</label>
-          <input id="kbSourceInput" type="text" placeholder="例如：统计课第3章讲义 p.12 或当前会话" />
-        </div>
-        <div class="form-actions">
-          <button type="submit" class="btn primary">保存知识</button>
-          <button type="button" class="btn" data-close-modal="knowledgeModal">取消</button>
-        </div>
-      </form>
     </div>
   </div>
 

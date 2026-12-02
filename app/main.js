@@ -1,5 +1,5 @@
 const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog, desktopCapturer, systemPreferences, powerMonitor } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -17,6 +17,7 @@ let panelWin = null;
 let tray = null;
 let backendProc = null;
 let panelVisible = false;
+let petVisible = true;
 
 function getDataDir() {
   if (app.isPackaged) {
@@ -197,23 +198,17 @@ function positionPanelNearPet() {
   const petBounds = petWin.getBounds();
   const display = screen.getDisplayMatching(petBounds);
   const wa = display.workArea;
-  const pw = 390;
-  const ph = 540;
+  const pw = 384;
+  const ph = 510;
 
-  let x = petBounds.x - pw - 8;
-  if (x < wa.x + 12) {
-    x = petBounds.x + petBounds.width + 8;
-  }
-  if (x + pw > wa.x + wa.width - 12) {
-    x = wa.x + wa.width - pw - 12;
-  }
+  let x = petBounds.x + petBounds.width / 2 - pw / 2;
+  if (x < wa.x + 12) x = wa.x + 12;
+  if (x + pw > wa.x + wa.width - 12) x = wa.x + wa.width - pw - 12;
 
-  let y = petBounds.y + petBounds.height - ph;
-  if (y < wa.y + 12) {
-    y = wa.y + 12;
-  }
-  if (y + ph > wa.y + wa.height - 12) {
-    y = wa.y + wa.height - ph - 12;
+  // Anchor directly above the pet's head so the bubble tail points down at the pet
+  let y = petBounds.y - ph + 44;
+  if (y < wa.y + 10) {
+    y = Math.min(wa.y + wa.height - ph - 12, petBounds.y + petBounds.height - 20);
   }
 
   panelWin.setBounds({ x: Math.round(x), y: Math.round(y), width: pw, height: ph });
@@ -221,14 +216,16 @@ function positionPanelNearPet() {
 
 function createPanelWindow() {
   panelWin = new BrowserWindow({
-    width: 960,
-    height: 680,
-    minWidth: 720,
-    minHeight: 520,
+    width: 384,
+    height: 510,
     show: false,
-    backgroundColor: "#ffffff",
-    titleBarStyle: "hiddenInset",
-    trafficLightPosition: { x: 14, y: 14 },
+    transparent: true,
+    backgroundColor: "#00000000",
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -236,6 +233,8 @@ function createPanelWindow() {
     },
   });
 
+  panelWin.setAlwaysOnTop(true, "floating");
+  panelWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   panelWin.loadFile(path.join(__dirname, "workspace.html"));
 
   panelWin.on("close", (e) => {
@@ -251,11 +250,28 @@ function createPanelWindow() {
   });
 }
 
+function setPetVisible(visible) {
+  petVisible = Boolean(visible);
+  if (petWin && !petWin.isDestroyed()) {
+    if (petVisible) {
+      petWin.showInactive();
+    } else {
+      petWin.hide();
+      togglePanel(false);
+    }
+  }
+  if (tray) tray.setContextMenu(buildContextMenu());
+}
+
 function togglePanel(forceState) {
   if (!panelWin) return;
   const next = typeof forceState === "boolean" ? forceState : !panelVisible;
+  if (next && !petVisible) {
+    setPetVisible(true);
+  }
   panelVisible = next;
   if (next) {
+    positionPanelNearPet();
     panelWin.show();
     panelWin.webContents.send("codesk:panel-open");
     panelWin.focus();
@@ -266,7 +282,8 @@ function togglePanel(forceState) {
 
 function buildContextMenu() {
   const items = [
-    { label: "打开 CoDesk", click: () => togglePanel(true) },
+    { label: panelVisible ? "收起气泡" : "打开气泡", click: () => togglePanel() },
+    { label: petVisible ? "隐藏桌宠" : "显示桌宠", click: () => setPetVisible(!petVisible) },
     { label: "暂停或继续看屏", click: async () => {
       const state = await httpGetJson(`${BACKEND_URL}/api/health`);
       if (state?.session_status === "active") {
@@ -279,7 +296,7 @@ function buildContextMenu() {
     { label: "退出 CoDesk", click: () => app.quit() },
   ];
   if (process.env.CODESK_DEBUG === "1") {
-    items.splice(2, 0, { label: "开发者日志", click: () => shell.openExternal(`${BACKEND_URL}/debug?token=${APP_TOKEN}`) });
+    items.splice(3, 0, { label: "开发者日志", click: () => shell.openExternal(`${BACKEND_URL}/debug?token=${APP_TOKEN}`) });
   }
   return Menu.buildFromTemplate(items);
 }
@@ -403,6 +420,29 @@ function reportCapture(status) {
 
 ipcMain.handle("codesk:capture-status", () => captureStatus);
 ipcMain.handle("codesk:open-library", () => shell.openPath(path.join(getDataDir(), "memory")));
+ipcMain.handle("codesk:open-notes-folder", () => {
+  const dir = path.join(getDataDir(), "memory", "notes");
+  fs.mkdirSync(dir, { recursive: true });
+  return shell.openPath(dir);
+});
+ipcMain.handle("codesk:activate-app", (event, appName) => {
+  if (!panelWin || event.sender !== panelWin.webContents) {
+    throw new Error("只能从 CoDesk 气泡切换应用");
+  }
+  const clean = typeof appName === "string" ? appName.trim() : "";
+  if (!clean || clean.length > 120 || /[\0\r\n]/.test(clean)) {
+    throw new Error("应用名称无效");
+  }
+  if (process.platform !== "darwin") return false;
+  return new Promise((resolve) => {
+    execFile("open", ["-a", clean], { timeout: 3000 }, (err) => resolve(!err));
+  });
+});
+ipcMain.handle("codesk:get-pet-visible", () => petVisible);
+ipcMain.handle("codesk:set-pet-visible", (_event, visible) => {
+  setPetVisible(Boolean(visible));
+  return petVisible;
+});
 ipcMain.handle("codesk:open-material-link", (event, value) => {
   if (!panelWin || event.sender !== panelWin.webContents) {
     throw new Error("只能从 CoDesk 工作区打开材料");

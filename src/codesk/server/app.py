@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from codesk.server.hub import CoDeskHub
@@ -86,6 +86,15 @@ class PersonalKnowledgeRequest(BaseModel):
     condition_text: str = ""
     source_ref: str = ""
     goal_title: str | None = None
+
+
+class NoteCompileRequest(BaseModel):
+    goal_title: str | None = None
+    session_id: str | None = None
+
+
+class NoteSaveRequest(BaseModel):
+    content: str
 
 
 class FrameIngestRequest(BaseModel):
@@ -272,8 +281,11 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
             return JSONResponse({"detail": "CoDesk is a local desktop service."}, status_code=403)
         if app_token and request.method != "OPTIONS":
             supplied = request.headers.get("x-codesk-token", "")
-            if request.url.path == "/debug" and os.environ.get("CODESK_DEBUG") == "1":
-                supplied = request.query_params.get("token", "")
+            if (
+                (request.url.path == "/debug" and os.environ.get("CODESK_DEBUG") == "1")
+                or request.url.path.startswith("/api/notes/assets/")
+            ):
+                supplied = supplied or request.query_params.get("token", "")
             if not compare_digest(supplied.encode(), app_token.encode()):
                 return JSONResponse({"detail": "Desktop access token required."}, status_code=401)
         response = await call_next(request)
@@ -474,6 +486,41 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
         if snap is None:
             raise HTTPException(status_code=404, detail="未找到对应的原始画面。")
         return snap
+
+    @app.get("/api/trajectory")
+    async def api_trajectory(session_id: str | None = None) -> dict[str, Any]:
+        return active_hub.get_trajectory(session_id=session_id)
+
+    @app.get("/api/notes")
+    async def api_list_notes() -> dict[str, Any]:
+        return {"items": active_hub.list_notes()}
+
+    @app.post("/api/notes/compile")
+    async def api_compile_note(body: NoteCompileRequest | None = None) -> dict[str, Any]:
+        req = body or NoteCompileRequest()
+        note = active_hub.compile_session_note(
+            goal_title=req.goal_title, session_id=req.session_id
+        )
+        return {"note": note, "items": active_hub.list_notes()}
+
+    @app.put("/api/notes/{slug}")
+    async def api_save_note(slug: str, body: NoteSaveRequest) -> dict[str, Any]:
+        note = active_hub.save_note(slug, body.content)
+        return {"note": note, "items": active_hub.list_notes()}
+
+    @app.delete("/api/notes/{slug}")
+    async def api_delete_note(slug: str) -> dict[str, Any]:
+        deleted = active_hub.delete_note(slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="未找到该笔记。")
+        return {"deleted": True, "items": active_hub.list_notes()}
+
+    @app.get("/api/notes/assets/{filename}")
+    async def api_note_asset(filename: str) -> FileResponse:
+        path = active_hub.get_note_asset_path(filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="未找到该图片资源。")
+        return FileResponse(path, media_type="image/jpeg")
 
     @app.get("/api/knowledge")
     async def api_list_knowledge() -> dict[str, Any]:
