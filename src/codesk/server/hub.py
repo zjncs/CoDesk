@@ -798,6 +798,18 @@ class CoDeskHub:
         with self._lock:
             updated = self.settings_manager.update(patch)
             self.model_router.refresh(updated)
+            chat_tier = updated.chat
+            live_gw = LLMGateway(
+                LLMConfig(
+                    provider=chat_tier.provider,
+                    base_url=chat_tier.base_url,
+                    model=chat_tier.model,
+                    api_key=chat_tier.resolved_api_key(),
+                    timeout_sec=chat_tier.timeout_sec,
+                )
+            )
+            self.llm_gateway = live_gw
+            self.harness.llm_gateway = live_gw
             self._capture_mode = self._normalize_capture_mode(updated.capture_mode)
             self._capture_interval_sec = max(1.0, float(updated.capture_interval_sec))
             return updated.to_safe_dict()
