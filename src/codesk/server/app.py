@@ -247,6 +247,26 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         return active_hub.get_daily_report(date_str=date_str)
 
+    @app.get("/api/settings")
+    async def api_get_settings() -> dict[str, Any]:
+        return active_hub.get_settings()
+
+    @app.post("/api/settings")
+    async def api_update_settings(body: dict[str, Any]) -> dict[str, Any]:
+        return active_hub.update_settings(body)
+
+    @app.get("/api/permissions")
+    async def api_permissions() -> dict[str, Any]:
+        return active_hub.check_permissions()
+
+    @app.get("/api/memory/files")
+    async def api_memory_files() -> dict[str, Any]:
+        return active_hub.list_memory_files()
+
+    @app.post("/api/curate")
+    async def api_curate() -> dict[str, Any]:
+        return active_hub.run_curator()
+
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()

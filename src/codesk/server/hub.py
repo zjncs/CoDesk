@@ -5,16 +5,25 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable
 import uuid
 
 from codesk.adapters.llm import LLMConfig, LLMGateway
+from codesk.adapters.model_router import ModelRouter
 from codesk.adapters.store import CoDeskStore
+from codesk.config.settings import SettingsManager
+from codesk.core.curator import MemoryCurator
 from codesk.core.daily_kb import DailyGoal, DailyKnowledgeBase, DailyReport
 from codesk.core.grounding import ThreeTierCapsule
 from codesk.core.harness import AgentHarness, HarnessResult, TraceSpan
+from codesk.core.markdown_memory import MarkdownMemoryVault
 from codesk.core.privacy import PrivacyGate, RedactionReceipt, RedactionRule
 from codesk.core.strategies.companion_cue import PetState
 from codesk.core.workspace_graph import FrameEvent
@@ -186,6 +195,8 @@ class CoDeskHub:
         strategy: str = "auto",
         offline_capture: bool = True,
         capture_interval_sec: float = 2.0,
+        settings_path: str | Path | None = None,
+        memory_dir: str | Path | None = None,
         time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -195,10 +206,23 @@ class CoDeskHub:
         self._capture_stop = threading.Event()
         self._capture_thread: threading.Thread | None = None
 
+        self.settings_manager = SettingsManager(path=settings_path)
+        self.model_router = ModelRouter(self.settings_manager.settings)
+        default_mem_dir = (
+            Path(memory_dir)
+            if memory_dir is not None
+            else (
+                Path(self.settings_manager.settings.memory_dir)
+                if self.settings_manager.settings.memory_dir
+                else Path(__file__).resolve().parents[3] / "output" / "memory"
+            )
+        )
         self.store = store or CoDeskStore(db_path)
         self.llm_gateway = llm_gateway or LLMGateway(llm_config)
         self.privacy_gate = privacy_gate or PrivacyGate()
         self.daily_kb = daily_kb or DailyKnowledgeBase(store=self.store)
+        self.memory_vault = MarkdownMemoryVault(default_mem_dir)
+        self.curator = MemoryCurator(self.memory_vault, self.daily_kb)
         self.capture_service = capture_service or ScreenCaptureService(
             offline_mode=offline_capture
         )
@@ -426,6 +450,10 @@ class CoDeskHub:
             # Update daily goal progress with active minutes.
             if active_sec > 0:
                 self.daily_kb.record_progress(active_sec / 60.0)
+            try:
+                self.curator.curate(capsules=result.capsules, goal_title=self._goal_title)
+            except Exception:
+                pass
 
             try:
                 self._pet_state = PetState(result.cue_output.pet_state)
@@ -761,3 +789,81 @@ class CoDeskHub:
                 "chat_history": list(self._chat_history),
                 "preference_rules": rules,
             }
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return self.settings_manager.settings.to_safe_dict()
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            updated = self.settings_manager.update(patch)
+            self.model_router.refresh(updated)
+            self._capture_mode = self._normalize_capture_mode(updated.capture_mode)
+            self._capture_interval_sec = max(1.0, float(updated.capture_interval_sec))
+            return updated.to_safe_dict()
+
+    def check_permissions(self) -> dict[str, Any]:
+        ocr_ready = self.harness.ocr_engine.vision_available
+        if self._offline_capture or platform.system() != "Darwin":
+            return {
+                "platform": platform.system(),
+                "screen_recording_ok": False if platform.system() == "Darwin" else True,
+                "ocr_ready": ocr_ready,
+                "detail": "offline_or_non_darwin",
+            }
+        sc_bin = shutil.which("screencapture")
+        if not sc_bin:
+            return {
+                "platform": "Darwin",
+                "screen_recording_ok": False,
+                "ocr_ready": ocr_ready,
+                "detail": "screencapture_missing",
+            }
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            proc = subprocess.run(
+                [sc_bin, "-x", "-t", "jpg", "-D", "1", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            ok = proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0
+            return {
+                "platform": "Darwin",
+                "screen_recording_ok": ok,
+                "ocr_ready": ocr_ready,
+                "detail": "ok" if ok else (proc.stderr.strip() or "permission_denied"),
+            }
+        except Exception as exc:
+            return {
+                "platform": "Darwin",
+                "screen_recording_ok": False,
+                "ocr_ready": ocr_ready,
+                "detail": str(exc),
+            }
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def list_memory_files(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "root_dir": str(self.memory_vault.root),
+                "files": self.memory_vault.list_files(),
+            }
+
+    def run_curator(self, date_str: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            caps = list(self._last_result.capsules) if self._last_result is not None else []
+            summary = self.curator.curate(
+                capsules=caps,
+                date_str=date_str,
+                goal_title=self._goal_title,
+            )
+            return summary.to_dict()

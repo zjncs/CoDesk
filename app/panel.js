@@ -70,6 +70,25 @@ async function refreshDaily() {
   el("dailyReportBox").textContent = r.markdown || JSON.stringify(r, null, 2);
 }
 
+async function refreshSettingsAndPerms() {
+  const [st, perm] = await Promise.all([
+    fetch(`${baseUrl}/api/settings`).then((r) => r.json()).catch(() => null),
+    fetch(`${baseUrl}/api/permissions`).then((r) => r.json()).catch(() => null),
+  ]);
+  if (st) {
+    el("visionModelInput").value = st.vision?.model || "qwen-vl-plus";
+    el("chatModelInput").value = st.chat?.model || "qwen-plus";
+    el("memoryModelInput").value = st.memory?.model || "qwen-plus";
+    if (st.chat?.api_key_set) el("apiKeyInput").placeholder = `已配置 (${st.chat.api_key_masked})`;
+  }
+  if (perm) {
+    el("permBadge").textContent = perm.screen_recording_ok ? "录屏已授权" : "录屏未授权";
+    el("permDetail").textContent = perm.screen_recording_ok
+      ? `桌面实时捕获正常 · Vision OCR: ${perm.ocr_ready ? "已就绪" : "离线兜底"}`
+      : `未授权 (${perm.detail})：请右键桌宠 → 打开 macOS 录屏权限设置，勾选 Electron 后重启。`;
+  }
+}
+
 // Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.onclick = () => {
@@ -78,6 +97,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     btn.classList.add("active");
     el(`tab-${btn.dataset.tab}`).classList.add("active");
     if (btn.dataset.tab === "daily") refreshDaily();
+    if (btn.dataset.tab === "settings") refreshSettingsAndPerms();
   };
 });
 
@@ -157,6 +177,29 @@ el("capsuleList").addEventListener("click", async (e) => {
 });
 
 el("refreshDailyBtn").onclick = refreshDaily;
+el("curateBtn").onclick = async () => {
+  const res = await fetch(`${baseUrl}/api/curate`, { method: "POST" }).then((r) => r.json());
+  el("dailyReportBox").textContent = `已同步 Markdown 记忆库：\n- 日报：${res.daily_file}\n- 规则：${res.rules_file}\n- 沉淀胶囊数：${res.capsules_consolidated}\n\n` + el("dailyReportBox").textContent;
+};
+el("checkPermBtn").onclick = refreshSettingsAndPerms;
+el("settingsForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const key = el("apiKeyInput").value.trim();
+  const patch = {
+    vision: { model: el("visionModelInput").value.trim() || "qwen-vl-plus", ...(key ? { api_key: key } : {}) },
+    chat: { model: el("chatModelInput").value.trim() || "qwen-plus", ...(key ? { api_key: key } : {}) },
+    memory: { model: el("memoryModelInput").value.trim() || "qwen-plus", ...(key ? { api_key: key } : {}) },
+  };
+  await fetch(`${baseUrl}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  el("apiKeyInput").value = "";
+  el("saveToast").textContent = "已保存";
+  setTimeout(() => { el("saveToast").textContent = ""; }, 2500);
+  refreshSettingsAndPerms();
+};
 el("redactBtn").onclick = async () => {
   const end = Math.max(0, curState.active_sec || 60);
   const start = Math.max(0, end - 60);

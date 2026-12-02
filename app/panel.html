@@ -26,9 +26,10 @@
     </form>
 
     <nav class="tabs">
-      <button class="tab active" data-tab="capsules">笔记与停点</button>
-      <button class="tab" data-tab="chat">零解释快聊</button>
-      <button class="tab" data-tab="daily">今日日报</button>
+      <button class="tab active" data-tab="capsules">笔记停点</button>
+      <button class="tab" data-tab="chat">快聊</button>
+      <button class="tab" data-tab="daily">记忆日报</button>
+      <button class="tab" data-tab="settings">设置</button>
     </nav>
 
     <main class="tab-body">
@@ -51,9 +52,35 @@
       <section id="tab-daily" class="pane">
         <div class="daily-actions">
           <button id="refreshDailyBtn" class="btn small">刷新日报</button>
-          <button id="redactBtn" class="btn small danger">删去近 60s 隐私片段</button>
+          <button id="curateBtn" class="btn small primary">同步 Markdown 记忆</button>
+          <button id="redactBtn" class="btn small danger">删近60s</button>
         </div>
         <pre id="dailyReportBox" class="report-pre">暂无今日日报数据。</pre>
+      </section>
+
+      <section id="tab-settings" class="pane">
+        <div class="cap-card" style="margin-bottom:8px;">
+          <div class="cap-title"><span>系统权限自检</span><span id="permBadge" class="pill">检查中</span></div>
+          <div id="permDetail" class="cap-obs">点击刷新检测 macOS 录屏与 Apple Vision OCR 状态</div>
+          <div class="cap-actions">
+            <button id="checkPermBtn" class="btn small">重新检测权限</button>
+          </div>
+        </div>
+        <form id="settingsForm" class="cap-card">
+          <div class="cap-title"><span>三档模型路由（Vision / Chat / Memory）</span></div>
+          <label class="cap-obs">API Key（DashScope / OpenAI 兼容，留空则沿用环境变量）</label>
+          <input id="apiKeyInput" type="password" placeholder="sk-..." style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
+          <label class="cap-obs">Vision 模型（看屏）</label>
+          <input id="visionModelInput" type="text" placeholder="qwen-vl-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
+          <label class="cap-obs">Chat 模型（对话）</label>
+          <input id="chatModelInput" type="text" placeholder="qwen-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
+          <label class="cap-obs">Memory 模型（记忆整理）</label>
+          <input id="memoryModelInput" type="text" placeholder="qwen-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
+          <div class="cap-actions">
+            <button type="submit" class="btn small primary">保存配置</button>
+            <span id="saveToast" class="cap-obs"></span>
+          </div>
+        </form>
       </section>
     </main>
   </div>
