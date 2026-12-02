@@ -4,6 +4,19 @@ let baseUrl = "http://127.0.0.1:8895";
 let curState = { session_status: "idle", active_sec: 0, capsules: [], chat_history: [] };
 let isRunning = false;
 let isPaused = false;
+let syncedActiveSec = 0;
+let syncedAtMs = Date.now();
+
+function updateLiveTimer() {
+  const status = curState.session_status || "idle";
+  const liveSec =
+    status === "active"
+      ? syncedActiveSec + Math.max(0, (Date.now() - syncedAtMs) / 1000)
+      : syncedActiveSec;
+  el("timerLabel").textContent = fmtMMSS(liveSec);
+}
+
+setInterval(updateLiveTimer, 500);
 
 function fmtMMSS(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -67,8 +80,10 @@ function applyState(st) {
   const status = curState.session_status || "idle";
   isRunning = status === "active" || status === "paused";
   isPaused = status === "paused";
+  syncedActiveSec = Number(curState.active_sec || 0);
+  syncedAtMs = Date.now();
   el("statusDot").classList.toggle("live", status === "active");
-  el("timerLabel").textContent = fmtMMSS(curState.active_sec || 0);
+  updateLiveTimer();
   el("sessionBtn").textContent = isRunning ? "结束并沉淀" : "开始陪伴";
   el("sessionBtn").className = isRunning ? "btn danger" : "btn primary";
   el("pauseBtn").classList.toggle("hidden", !isRunning);
@@ -87,9 +102,10 @@ async function refreshDaily() {
 }
 
 async function refreshSettingsAndPerms() {
-  const [st, perm] = await Promise.all([
+  const [st, perm, nativePerm] = await Promise.all([
     fetch(`${baseUrl}/api/settings`).then((r) => r.json()).catch(() => null),
     fetch(`${baseUrl}/api/permissions`).then((r) => r.json()).catch(() => null),
+    window.codeskElectron?.getScreenPermission?.().catch(() => null) || Promise.resolve(null),
   ]);
   if (st) {
     el("visionModelInput").value = st.vision?.model || "qwen-vl-plus";
@@ -97,12 +113,16 @@ async function refreshSettingsAndPerms() {
     el("memoryModelInput").value = st.memory?.model || "qwen-plus";
     if (st.chat?.api_key_set) el("apiKeyInput").placeholder = `已配置 (${st.chat.api_key_masked})`;
   }
-  if (perm) {
-    el("permBadge").textContent = perm.screen_recording_ok ? "录屏已授权" : "录屏未授权";
-    el("permDetail").textContent = perm.screen_recording_ok
-      ? `桌面实时捕获正常 · Vision OCR: ${perm.ocr_ready ? "已就绪" : "离线兜底"}`
-      : `未授权 (${perm.detail})：请右键桌宠 → 打开 macOS 录屏权限设置，勾选 Electron 后重启。`;
-  }
+  const screenOk = Boolean(nativePerm ? nativePerm.granted : perm?.screen_recording_ok);
+  const ocrOk = Boolean(perm?.ocr_ready);
+  const badge = el("permBadge");
+  badge.textContent = screenOk ? "录屏已授权" : "录屏未授权";
+  badge.className = screenOk ? "pill ok" : "pill warn";
+  const vg = curState.visual_gate;
+  const vgText = vg ? ` · 分层统计 L0:${vg.l0_skipped} L1:${vg.l1_ocr_only} L2:${vg.l2_vlm_calls}` : "";
+  el("permDetail").textContent = screenOk
+    ? `CoDesk 原生屏幕捕获已就绪 · Vision OCR: ${ocrOk ? "已就绪" : "离线兜底"}${vgText}`
+    : `当前状态 (${nativePerm?.status || perm?.detail || "denied"})：请在 macOS「录屏与系统录音」里先关闭再重新打开 CoDesk，然后重启应用。`;
 }
 
 // Tabs

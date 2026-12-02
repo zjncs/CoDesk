@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog, desktopCapturer, systemPreferences } = require("electron");
 const { spawn, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -106,7 +106,6 @@ async function ensureBackendRunning() {
       String(BACKEND_PORT),
       "--mode",
       "pixel_plus_ax",
-      "--live-capture",
       "--data-dir",
       dataDir,
     ],
@@ -350,6 +349,98 @@ ipcMain.on("pet:context-menu", () => {
 });
 
 ipcMain.handle("codesk:backend-url", () => BACKEND_URL);
+ipcMain.handle("codesk:screen-permission", () => {
+  if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
+    const status = systemPreferences.getMediaAccessStatus("screen");
+    return { status, granted: status === "granted" };
+  }
+  return { status: "granted", granted: true };
+});
+
+function httpGetJson(url) {
+  return new Promise((resolve) => {
+    const req = http.get(url, { timeout: 1200 }, (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => {
+        try {
+          resolve(JSON.parse(body));
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
+function httpPostJson(url, payload) {
+  return new Promise((resolve) => {
+    const data = Buffer.from(JSON.stringify(payload), "utf8");
+    const req = http.request(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": data.length,
+        },
+        timeout: 4000,
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      }
+    );
+    req.on("error", () => resolve(false));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.write(data);
+    req.end();
+  });
+}
+
+let captureInFlight = false;
+let captureInterval = null;
+
+function startElectronCaptureLoop() {
+  if (captureInterval) clearInterval(captureInterval);
+  captureInterval = setInterval(async () => {
+    if (captureInFlight) return;
+    captureInFlight = true;
+    try {
+      const health = await httpGetJson(`${BACKEND_URL}/api/health`);
+      if (!health || health.session_status !== "active") {
+        return;
+      }
+      if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
+        if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
+          return;
+        }
+      }
+      const sources = await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: 1280, height: 720 },
+      });
+      if (!sources || !sources.length) return;
+      const jpg = sources[0].thumbnail.toJPEG(78);
+      if (!jpg || !jpg.length) return;
+      await httpPostJson(`${BACKEND_URL}/api/frame/ingest`, {
+        image_b64: jpg.toString("base64"),
+      });
+    } catch (_) {
+      // ignore transient capture errors
+    } finally {
+      captureInFlight = false;
+    }
+  }, 2000);
+}
 
 app.whenReady().then(async () => {
   if (process.platform === "darwin" && app.dock) {
@@ -359,6 +450,7 @@ app.whenReady().then(async () => {
   createPetWindow();
   createPanelWindow();
   setupTray();
+  startElectronCaptureLoop();
 
   globalShortcut.register("CommandOrControl+Shift+Space", () => {
     togglePanel();
@@ -366,6 +458,7 @@ app.whenReady().then(async () => {
 });
 
 app.on("will-quit", () => {
+  if (captureInterval) clearInterval(captureInterval);
   globalShortcut.unregisterAll();
   if (backendProc && !backendProc.killed) {
     try {

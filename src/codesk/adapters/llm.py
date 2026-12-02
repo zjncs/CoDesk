@@ -196,24 +196,30 @@ class LLMGateway:
                     ),
                 }
 
-        # Deterministic offline synthesis
+        # Deterministic offline synthesis (clean, readable, non-robotic)
         concept_str = "、".join(concepts[:4]) if concepts else node_label
-        path_str = " -> ".join(causal_path) if causal_path else f"{app_hint}: {node_label}"
+        path_str = " → ".join(causal_path) if causal_path else f"{app_hint} · {node_label}"
+        obs_lead = ""
+        if observed_texts:
+            first_obs = observed_texts[0].replace("\n", " ").strip()
+            if len(first_obs) > 96:
+                first_obs = first_obs[:96] + "…"
+            obs_lead = f"要点：{first_obs}"
         pref_hint = f"（已应用偏好：{preference_rules[0][:24]}）" if preference_rules else ""
         if strategy == "study_notes":
             return {
-                "title": f"学习笔记切片：{node_label[:48]}",
+                "title": f"{app_hint} · {node_label[:40]}",
                 "inferred_draft": sanitize_no_focus_inference(
-                    f"[INF 待确认草稿] 沿轨迹「{path_str}」提炼核心概念：{concept_str}。{pref_hint}"
+                    f"轨迹「{path_str}」· 概念：{concept_str}" + (f" · {obs_lead}" if obs_lead else "") + pref_hint
                 ),
-                "next_step": f"复核并巩固「{concept_str}」的关键公式或边界条件。",
+                "next_step": f"复核并整理「{concept_str}」的关键结论或边界条件。",
             }
         return {
-            "title": f"工作停点胶囊：{node_label[:48]}",
+            "title": f"{app_hint} · {node_label[:40]}",
             "inferred_draft": sanitize_no_focus_inference(
-                f"[INF 待确认草稿] 当前跨应用链路停在「{path_str}」，核心对象：{concept_str}。{pref_hint}"
+                f"停在「{path_str}」" + (f" · {obs_lead}" if obs_lead else f" · 核心对象：{concept_str}") + pref_hint
             ),
-            "next_step": f"回到 {app_hint} 的「{node_label[:40]}」继续推进 {concept_str}。",
+            "next_step": f"切回 {app_hint}（{node_label[:36]}）继续处理 {concept_str}。",
         }
 
     def answer_stuck_chat(self, chat_context: dict[str, Any]) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,13 @@ class ChatRequest(BaseModel):
     text: str | None = None
     message: str | None = None
     session_id: str | None = None
+
+
+class FrameIngestRequest(BaseModel):
+    image_b64: str = ""
+    app_hint: str = ""
+    window_title: str = ""
+    force_vlm: bool = False
 
 
 _DEBUG_HTML = """<!DOCTYPE html>
@@ -244,6 +252,49 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
         if not text:
             raise HTTPException(status_code=422, detail="Chat text is required.")
         return active_hub.chat(text, session_id=body.session_id)
+
+    _electron_frame_counter = {"count": 0}
+
+    @app.post("/api/frame/ingest")
+    async def api_frame_ingest(body: FrameIngestRequest) -> dict[str, Any]:
+        """Accept a live JPEG frame captured directly by Electron desktopCapturer."""
+        raw_bytes = b""
+        if body.image_b64:
+            try:
+                raw_bytes = base64.b64decode(body.image_b64)
+            except Exception:
+                raw_bytes = b""
+        app_hint = body.app_hint.strip()
+        win_title = body.window_title.strip()
+        if not app_hint and active_hub._capture_mode == "pixel_plus_ax":
+            app_hint, win_title = active_hub._read_macos_frontmost_app()
+        res = active_hub.ingest_frame(
+            image_bytes=raw_bytes or None,
+            app_hint=app_hint,
+            window_title=win_title,
+            auto_start=False,
+        )
+        if not res.get("skipped"):
+            _electron_frame_counter["count"] += 1
+            if _electron_frame_counter["count"] % 6 == 0:
+                sid = res.get("session_id")
+                if sid:
+                    with active_hub._lock:
+                        if active_hub._session_id == sid and active_hub._clock.status == "active":
+                            live_res = active_hub.harness.run_pipeline(
+                                sid,
+                                strategy=active_hub._strategy,
+                                goal_title=active_hub._goal_title,
+                                capture_mode=active_hub._capture_mode,
+                            )
+                            active_hub._last_result = live_res
+                            from codesk.server.hub import serialize_capsule_for_api
+                            caps_out = [serialize_capsule_for_api(c) for c in live_res.capsules]
+                        else:
+                            caps_out = []
+                    for cap_dict in caps_out:
+                        active_hub.broadcaster.publish("capsule", cap_dict)
+        return res
 
     @app.get("/api/daily-report")
     async def api_daily_report(

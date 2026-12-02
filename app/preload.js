@@ -7,4 +7,5 @@ contextBridge.exposeInMainWorld("codeskElectron", {
   closePanel: () => ipcRenderer.send("panel:close"),
   showContextMenu: () => ipcRenderer.send("pet:context-menu"),
   getBackendUrl: () => ipcRenderer.invoke("codesk:backend-url"),
+  getScreenPermission: () => ipcRenderer.invoke("codesk:screen-permission"),
 });
