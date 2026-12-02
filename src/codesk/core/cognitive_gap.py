@@ -92,6 +92,10 @@ class CognitiveGapFilter:
         for entry in initial_entries or []:
             self._entries[entry.concept.lower()] = entry
 
+    def forget(self, concepts: set[str]) -> None:
+        for concept in concepts:
+            self._entries.pop(concept.lower(), None)
+
     def get_entry(self, concept: str) -> KnowledgeEntry | None:
         """Look up a tracked concept case-insensitively."""
         return self._entries.get(concept.strip().lower())

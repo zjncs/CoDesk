@@ -1,7 +1,7 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body {
-  width: 390px;
-  height: 540px;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   background: transparent;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
@@ -138,3 +138,22 @@ html, body {
   border-left: 3px solid #38bdf8;
 }
 .trace-item .meta { color: #94a3b8; font-size: 10px; margin-bottom: 2px; }
+
+.capture-label, #captureLabel, #timerLabel, .report-note { color: #abb9cd; font-size: 12px; }
+.task-form { display: grid; gap: 8px; padding-bottom: 10px; }
+.task-fields, .task-controls { display: flex; align-items: center; gap: 8px; }
+.task-fields #goalInput { flex: 1; min-width: 110px; }
+.task-fields input[type=number] { width: 62px; flex: 0 0 62px; }
+.task-controls #timerLabel { margin-left: auto; }
+.pane h2 { font-size: 14px; margin: 0 0 8px; }
+.pane h3 { font-size: 13px; margin: 12px 0 4px; }
+.pane p { margin: 5px 0 8px; line-height: 1.5; }
+.pane ul { padding-left: 20px; margin: 4px 0 10px; }
+.pane li { margin: 4px 0; line-height: 1.4; }
+.pane details { margin: 8px 0; font-size: 12px; }
+.check-row { display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 12px; }
+#settingsForm > input, #pointText { display: block; width: 100%; margin: 5px 0 8px; }
+.pane input:not([type=checkbox]) { background: #172133; color: #eff6ff; border: 1px solid #41546b; border-radius: 6px; padding: 6px; }
+.feedback { padding: 7px 12px; color: #c5e5ff; font-size: 12px; }
+.report-content { padding: 6px 2px; }
+#tab-work .cap-card { margin-bottom: 8px; }

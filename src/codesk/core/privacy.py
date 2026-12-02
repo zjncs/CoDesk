@@ -140,6 +140,8 @@ class PrivacyGate:
                 # Zero out sensitive fields in place to guarantee hard-delete semantics.
                 ev.image_b64 = ""
                 ev.ocr_text = ""
+                ev.ocr_blocks = []
+                ev.visual_summary = ""
                 ev.window_title = ""
                 ev.ax_summary = ""
                 if matched_rule.rule_id not in triggered_rules:
@@ -150,6 +152,13 @@ class PrivacyGate:
             orig_title = ev.window_title
             orig_ax = ev.ax_summary
             ev.ocr_text = self.redact_text(ev.ocr_text, extra_rules=extra_rules)
+            ev.visual_summary = self.redact_text(ev.visual_summary, extra_rules=extra_rules)
+            ev.ocr_blocks = [
+                {**block, "text": self.redact_text(str(block.get("text", "")), extra_rules=extra_rules)}
+                for block in ev.ocr_blocks
+            ]
+            if ev.ocr_text != orig_ocr:
+                ev.image_b64 = ""
             ev.window_title = self.redact_text(ev.window_title, extra_rules=extra_rules)
             ev.ax_summary = self.redact_text(ev.ax_summary, extra_rules=extra_rules)
             removed_chars = (

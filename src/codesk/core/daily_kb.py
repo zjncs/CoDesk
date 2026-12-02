@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 import time
 from typing import Any, Protocol
 import uuid
@@ -15,6 +15,7 @@ class _DailyStoreProtocol(Protocol):
     def save_goal(self, goal: DailyGoal) -> None: ...
     def list_goals(self, date_str: str | None = None) -> list[DailyGoal]: ...
     def save_preference_rule(self, rule: PreferenceRule) -> None: ...
+    def delete_preference_rule(self, rule_id: str) -> None: ...
     def list_preference_rules(self, scope: str | None = None) -> list[PreferenceRule]: ...
     def list_capsules(self, session_id: str | None = None) -> list[ThreeTierCapsule]: ...
 
@@ -218,15 +219,23 @@ class DailyKnowledgeBase:
         return [r for r in rules if r.scope in {"global", scope}]
 
     def learn_from_capsule_edit(
-        self, strategy: str, preference_note: str
+        self, strategy: str, preference_note: str, *, capsule_id: str = ""
     ) -> PreferenceRule | None:
         """Promote a user's capsule edit note into a reusable cross-session rule."""
         cleaned = preference_note.strip()
         if not cleaned:
             return None
         return self.add_preference_rule(
-            cleaned, scope=strategy or "global", source="capsule_edit"
+            cleaned, scope=strategy or "global", source=f"capsule_edit:{capsule_id}" if capsule_id else "capsule_edit"
         )
+
+    def forget_capsule_preferences(self, capsule_ids: list[str]) -> None:
+        sources = {f"capsule_edit:{capsule_id}" for capsule_id in capsule_ids}
+        for rule_id, rule in list(self._rules.items()):
+            if rule.source in sources:
+                if self._store is not None:
+                    self._store.delete_preference_rule(rule_id)
+                del self._rules[rule_id]
 
     def generate_daily_report(
         self,
@@ -241,7 +250,10 @@ class DailyKnowledgeBase:
         if capsules is not None:
             day_capsules = list(capsules)
         elif self._store is not None:
-            day_capsules = self._store.list_capsules()
+            day_capsules = [
+                capsule for capsule in self._store.list_capsules()
+                if datetime.fromtimestamp(capsule.created_at).date().isoformat() == resolved_date
+            ]
         else:
             day_capsules = []
 

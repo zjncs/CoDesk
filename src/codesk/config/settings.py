@@ -49,6 +49,8 @@ class CoDeskSettings:
     capture_interval_sec: float = 2.5
     discard_raw_frames: bool = True
     memory_dir: str = ""
+    allow_cloud: bool = False
+    resume_capture: bool = False
     vision: ModelTierConfig = field(
         default_factory=lambda: ModelTierConfig(model="qwen-vl-plus")
     )
@@ -68,6 +70,8 @@ class CoDeskSettings:
             "capture_interval_sec": self.capture_interval_sec,
             "discard_raw_frames": self.discard_raw_frames,
             "memory_dir": self.memory_dir,
+            "allow_cloud": self.allow_cloud,
+            "resume_capture": self.resume_capture,
             "vision": self.vision.to_safe_dict(),
             "chat": self.chat.to_safe_dict(),
             "memory": self.memory.to_safe_dict(),
@@ -94,6 +98,8 @@ class SettingsManager:
                 capture_interval_sec=float(raw.get("capture_interval_sec", 2.5)),
                 discard_raw_frames=bool(raw.get("discard_raw_frames", True)),
                 memory_dir=str(raw.get("memory_dir", "")),
+                allow_cloud=raw.get("allow_cloud") is True,
+                resume_capture=raw.get("resume_capture") is True,
                 vision=ModelTierConfig(**(raw.get("vision") or {})),
                 chat=ModelTierConfig(**(raw.get("chat") or {})),
                 memory=ModelTierConfig(**(raw.get("memory") or {})),
@@ -113,6 +119,9 @@ class SettingsManager:
             s.capture_interval_sec = max(1.0, min(60.0, float(patch["capture_interval_sec"])))
         if "discard_raw_frames" in patch:
             s.discard_raw_frames = bool(patch["discard_raw_frames"])
+        for key in ("allow_cloud", "resume_capture"):
+            if isinstance(patch.get(key), bool):
+                setattr(s, key, patch[key])
         if "memory_dir" in patch:
             s.memory_dir = str(patch["memory_dir"])
         for tier_name in ("vision", "chat", "memory"):
@@ -136,3 +145,4 @@ class SettingsManager:
             json.dumps(self._settings.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        self.path.chmod(0o600)

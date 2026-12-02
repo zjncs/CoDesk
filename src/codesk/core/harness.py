@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import threading
+import json
 import time
 from typing import Any, Callable
 import uuid
 
 from codesk.adapters.llm import LLMGateway
 from codesk.adapters.store import CoDeskStore
+from codesk.core.context_manager import ContextAssembler
 from codesk.core.cognitive_gap import CognitiveGapFilter, GapScore
 from codesk.core.daily_kb import DailyKnowledgeBase, DailyReport
 from codesk.core.grounding import ThreeTierCapsule
@@ -26,6 +28,7 @@ from codesk.core.strategies.study_notes import StudyNotesStrategy
 from codesk.core.strategies.work_stoppoint import WorkStopPointStrategy
 from codesk.core.workspace_graph import (
     FrameEvent,
+    extract_concepts,
     GraphNode,
     WorkspaceGraph,
     WorkspaceGraphCompiler,
@@ -157,6 +160,9 @@ class AgentHarness:
         self.vision_analyzer = vision_analyzer
         self.vision_available_fn = vision_available_fn
         self.async_vlm = async_vlm
+        self._vision_lock = threading.Lock()
+        self._vision_busy = False
+        self._vision_epoch = 0
 
         self.companion_cue = CompanionCueStrategy()
         if strategy_registry is not None:
@@ -209,11 +215,18 @@ class AgentHarness:
         """Run tiered sensing (L0 diff-skip -> L1 local OCR/AX -> L2 threshold VLM) and buffer FrameEvent."""
         t0 = time.perf_counter()
         diff_res = self.frame_diff.analyze(frame)
-        is_first_frame = len(self._session_events.get(session_id, [])) == 0
+        history = self._session_events.get(session_id, [])
+        is_first_frame = not history
+        self.ax_extractor.enabled = capture_mode == "pixel_plus_ax"
+        ax_snap = self.ax_extractor.capture_snapshot(injected=injected_ax)
+        resolved_app = app_hint or (ax_snap.app_name if ax_snap.available else "") or "Desktop"
+        resolved_title = window_title or (ax_snap.window_title if ax_snap.available else "")
+        window_changed = bool(history and (resolved_app, resolved_title) != (history[-1].app_hint, history[-1].window_title))
 
         if (
             injected_ocr is None
             and not is_first_frame
+            and not window_changed
             and self.visual_gate.should_skip_l1(diff_res.diff_score, force_vlm=force_vlm)
         ):
             ocr_res = OCRResult(text="", blocks=[], engine="l0_diff_skip", latency_ms=0.0)
@@ -223,14 +236,9 @@ class AgentHarness:
                 injected_text=injected_ocr,
             )
 
-        self.ax_extractor.enabled = capture_mode == "pixel_plus_ax"
-        ax_snap = self.ax_extractor.capture_snapshot(injected=injected_ax)
-
-        resolved_app = app_hint or (ax_snap.app_name if ax_snap.available else "") or "Desktop"
-        resolved_title = window_title or (ax_snap.window_title if ax_snap.available else "")
-
         vlm_ready = bool(
             self.vision_analyzer is not None
+            and not self._vision_busy
             and (self.vision_available_fn() if self.vision_available_fn is not None else True)
         )
         gate_decision = self.visual_gate.evaluate(
@@ -241,7 +249,7 @@ class AgentHarness:
             window_title=resolved_title,
             vlm_available=vlm_ready,
             force_vlm=force_vlm,
-            is_first_frame=is_first_frame,
+            is_first_frame=is_first_frame or window_changed,
         )
 
         image_b64 = ""
@@ -257,6 +265,7 @@ class AgentHarness:
             app_hint=resolved_app,
             window_title=resolved_title,
             ocr_text=ocr_res.text,
+            ocr_blocks=ocr_res.blocks,
             diff_score=diff_res.diff_score,
             is_keyframe=diff_res.is_keyframe or gate_decision.tier == "L2_VLM",
             is_static=diff_res.is_static,
@@ -264,12 +273,22 @@ class AgentHarness:
             image_b64=image_b64,
             ax_summary=ax_snap.tree_summary if ax_snap.available else "",
         )
-        self._session_events.setdefault(session_id, []).append(event)
+        safe_events, _ = self.privacy_gate.filter_events(session_id, [event])
+        self._session_events.setdefault(session_id, []).extend(safe_events)
+        if len(self._session_events[session_id]) > 1800:
+            del self._session_events[session_id][:-1800]
 
-        if gate_decision.tier == "L2_VLM" and self.vision_analyzer is not None and frame.image_bytes:
+        if (
+            gate_decision.tier == "L2_VLM" and self.vision_analyzer is not None and frame.image_bytes
+            and safe_events and event.ocr_text == ocr_res.text
+            and event.window_title == resolved_title and event.ax_summary == (ax_snap.tree_summary if ax_snap.available else "")
+        ):
             img_copy = bytes(frame.image_bytes)
             ocr_copy = ocr_res.text
             analyzer = self.vision_analyzer
+            with self._vision_lock:
+                epoch = self._vision_epoch
+                self._vision_busy = True
 
             def _run_l2_vlm() -> None:
                 vt0 = time.perf_counter()
@@ -284,29 +303,30 @@ class AgentHarness:
                 except Exception:
                     summary = None
                 v_ms = (time.perf_counter() - vt0) * 1000.0
-                if summary:
-                    event.ocr_text = (
-                        f"{event.ocr_text}\n[VLM视觉] {summary}".strip()
-                        if event.ocr_text
-                        else f"[VLM视觉] {summary}"
+                with self._vision_lock:
+                    self._vision_busy = False
+                    if epoch != self._vision_epoch or not any(e is event for e in self._session_events.get(session_id, ())):
+                        return
+                    if summary:
+                        summary = self.privacy_gate.redact_text(summary)
+                        event.visual_summary = summary[:700]
+                    self._emit_trace(
+                        session_id=session_id,
+                        kind="SENSING",
+                        title=f"L2 视觉模型看图 [{resolved_app}]",
+                        summary=(
+                            f"reason={gate_decision.reason}, diff={diff_res.diff_score:.3f} -> "
+                            + ("已返回" if summary else "无返回/已降级")
+                        ),
+                        duration_ms=v_ms,
+                        payload={
+                            "session_id": session_id,
+                            "event_id": event.event_id,
+                            "tier": "L2_VLM",
+                            "reason": gate_decision.reason,
+                            "vlm_ok": bool(summary),
+                        },
                     )
-                self._emit_trace(
-                    session_id=session_id,
-                    kind="SENSING",
-                    title=f"L2 视觉模型看图 [{resolved_app}]",
-                    summary=(
-                        f"reason={gate_decision.reason}, diff={diff_res.diff_score:.3f} -> "
-                        + (summary[:80] if summary else "无返回/已降级")
-                    ),
-                    duration_ms=v_ms,
-                    payload={
-                        "session_id": session_id,
-                        "event_id": event.event_id,
-                        "tier": "L2_VLM",
-                        "reason": gate_decision.reason,
-                        "vlm_ok": bool(summary),
-                    },
-                )
 
             if self.async_vlm and not force_vlm:
                 threading.Thread(target=_run_l2_vlm, name="codesk-l2-vlm", daemon=True).start()
@@ -568,6 +588,7 @@ class AgentHarness:
             cap.next_step = next_step.strip()
 
         if norm_action == "delete":
+            self._forget_capsule_learning(cap)
             cap.status = "deleted"
             cap.observed_facts = []
             cap.evidence_slices = []
@@ -583,18 +604,18 @@ class AgentHarness:
             cap.status = "confirmed"
             self.store.save_capsule(cap)
 
-        updated_entries = self.cognitive_gap.record_feedback(
+        updated_entries = [] if norm_action == "delete" else self.cognitive_gap.record_feedback(
             cap.concepts,
             action=norm_action,
             edited_text=f"{cap.confirmed_stop_point} {cap.next_step}",
         )
         for entry in updated_entries:
-            self.store.save_knowledge_entry(entry)
+            self.store.save_knowledge_entry(entry, capsule_id=cap.capsule_id)
 
         created_rule = None
-        if preference_note and preference_note.strip():
+        if norm_action != "delete" and preference_note and preference_note.strip():
             created_rule = self.daily_kb.learn_from_capsule_edit(
-                cap.strategy, preference_note
+                "global", preference_note, capsule_id=cap.capsule_id
             )
 
         self._emit_trace(
@@ -617,6 +638,11 @@ class AgentHarness:
         )
         return cap
 
+    def _forget_capsule_learning(self, capsule: ThreeTierCapsule) -> None:
+        concepts = set(capsule.concepts)
+        concepts.update(extract_concepts(f"{capsule.confirmed_stop_point} {capsule.next_step}", limit=6))
+        self.cognitive_gap.forget(self.store.forget_concepts(concepts, [capsule.capsule_id]))
+
     def redact_session_segment(
         self,
         session_id: str,
@@ -624,9 +650,12 @@ class AgentHarness:
         end_sec: float,
         *,
         reason: str = "user_requested_range_delete",
+        invalidate_derived: bool = False,
     ) -> RedactionReceipt:
         """Hard-delete buffered events in ``[start_sec, end_sec]`` and persist a receipt."""
         t0 = time.perf_counter()
+        with self._vision_lock:
+            self._vision_epoch += 1
         events = self._session_events.get(session_id, [])
         kept, receipt = self.privacy_gate.redact_range(
             session_id, events, start_sec, end_sec, reason=reason
@@ -637,19 +666,19 @@ class AgentHarness:
         # Hard-delete any already-generated capsules whose evidence slices fall in [start_sec, end_sec]
         purged_capsule_ids: list[str] = []
         for cap in self.store.list_capsules(session_id=session_id):
-            in_range = (
-                any(
-                    start_sec <= float(sl.active_sec) <= end_sec
-                    for sl in cap.evidence_slices
-                )
-                if cap.evidence_slices
-                else (not kept)
-            )
+            # Notes may summarize OCR beyond the retained evidence slices.
+            # For a partially retained session, conservatively discard derived notes.
+            in_range = invalidate_derived or bool(receipt.redacted_frames) or any(
+                start_sec <= sl.active_sec <= end_sec for sl in cap.evidence_slices
+            ) or not cap.evidence_slices
             if in_range:
+                self._forget_capsule_learning(cap)
                 self.store.delete_capsule(cap.capsule_id)
                 purged_capsule_ids.append(cap.capsule_id)
-        if purged_capsule_ids:
-            self.store.delete_traces_for_capsules(purged_capsule_ids)
+        self.frame_diff.reset()
+        self.visual_gate.reset()
+        self.store.delete_session_traces(session_id)
+        self._traces = [trace for trace in self._traces if trace.payload.get("session_id") != session_id]
         # Drop cached in-memory graph so redacted frames/nodes cannot leak into chat/resumption
         self._session_graphs.pop(session_id, None)
 
@@ -676,11 +705,16 @@ class AgentHarness:
         user_message: str,
         *,
         goal_title: str = "",
+        context_assembler: ContextAssembler | None = None,
+        static_prefix: str = "",
+        chat_turns: list[dict] | None = None,
+        memory_context: str = "",
     ) -> dict[str, Any]:
         """Zero-context stuck-chat grounded in current session graph & capsules."""
         t0 = time.perf_counter()
         safe_message = self.privacy_gate.redact_text(user_message)
-        graph = self._session_graphs.get(session_id)
+        current_events = self._session_events.get(session_id, [])
+        graph = self.graph_compiler.compile(session_id, current_events[-12:]) if current_events else self._session_graphs.get(session_id)
         capsules = [
             c
             for c in self.store.list_capsules(session_id=session_id)
@@ -694,7 +728,33 @@ class AgentHarness:
             goal_title=goal_title,
             preference_rules=prefs,
         )
-        reply = self.llm_gateway.answer_stuck_chat(ctx)
+        if current_events:
+            latest = current_events[-1]
+            visible_text = latest.readable_text()
+            for candidate in reversed(current_events[-12:]):
+                if (candidate.app_hint, candidate.window_title) != (latest.app_hint, latest.window_title):
+                    break
+                if candidate.ocr_text:
+                    visible_text = candidate.readable_text()
+                    break
+            ctx["current_screen"] = {
+                "app": latest.app_hint,
+                "window": latest.window_title,
+                "text": visible_text[:1200],
+            }
+        usage = None
+        if context_assembler is not None:
+            screen = {key: value for key, value in ctx.items() if key != "user_message"}
+            system, user, usage = context_assembler.assemble(
+                static_prefix=static_prefix,
+                screen_context=json.dumps(screen, ensure_ascii=False),
+                chat_turns=chat_turns,
+                memory_context=memory_context,
+                user_query=context_assembler.budget.trim_text(safe_message, 900),
+            )
+            reply = self.llm_gateway.answer_stuck_chat(ctx, prompt=(system, user))
+        else:
+            reply = self.llm_gateway.answer_stuck_chat(ctx)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         self._emit_trace(
@@ -705,8 +765,8 @@ class AgentHarness:
             duration_ms=elapsed_ms,
             payload={
                 "session_id": session_id,
-                "user_message": safe_message[:120],
                 "capsule_context_count": len(capsules),
+                "context_usage": usage.to_dict() if usage else {},
                 "offline_fallback": not self.llm_gateway.is_online,
             },
         )

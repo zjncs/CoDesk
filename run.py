@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -297,7 +298,8 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
 
         app = create_app(hub)
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        packaged = bool(os.environ.get("CODESK_APP_TOKEN"))
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning" if packaged else "info", access_log=not packaged)
     return 0
 
 

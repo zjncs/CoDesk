@@ -14,6 +14,7 @@ from codesk.core.grounding import (
     ThreeTierCapsule,
     sanitize_no_focus_inference,
 )
+from codesk.core.screen_evidence import prioritized_lines, summarize_screen
 from codesk.core.workspace_graph import GraphNode, WorkspaceGraph
 
 
@@ -103,7 +104,7 @@ class SemanticDiffBuilder:
             concepts = list(gap.matched_concepts or node.concepts)[:6]
             observed_texts = [f.statement for f in observed_facts]
 
-            if self.llm_gateway is not None:
+            if self.llm_gateway is not None and getattr(self.llm_gateway, "is_online", True):
                 synth = self.llm_gateway.synthesize_capsule(
                     strategy=strategy,
                     node_label=node.label,
@@ -115,14 +116,7 @@ class SemanticDiffBuilder:
                     goal_title=goal_title,
                 )
             else:
-                synth = self._deterministic_synthesis(
-                    strategy=strategy,
-                    node=node,
-                    gap=gap,
-                    causal_path=causal_path,
-                    concepts=concepts,
-                    goal_title=goal_title,
-                )
+                synth = summarize_screen(node.app_hint, node.label, node.latest_text or node.text_digest, node.visual_summary)
 
             # Attach session static_spans to the primary capsule (and any overlapping ones).
             node_unknowns = list(graph.static_spans) if idx == 0 else [
@@ -168,8 +162,7 @@ class SemanticDiffBuilder:
             GroundingItem(
                 tier=EpistemicTier.OBS,
                 statement=(
-                    f"在 {node.app_hint} 视图「{node.label}」累计停留 {node.dwell_sec:.0f}s，"
-                    f"变化密度 {node.change_density:.2f}，跨上下文回看 {node.revisit_count} 次。"
+                    f"前台窗口：{node.app_hint} · {node.label}"
                 ),
                 confidence=1.0,
                 evidence_ids=ev_ids,
@@ -177,48 +170,15 @@ class SemanticDiffBuilder:
         )
         for sl in slices[:2]:
             if sl.ocr_excerpt.strip():
+                excerpt = "；".join(prioritized_lines(sl.ocr_excerpt)[:3])
+                if not excerpt:
+                    continue
                 facts.append(
                     GroundingItem(
                         tier=EpistemicTier.OBS,
-                        statement=f"屏幕可见文本（{sl.active_sec:.0f}s）：{sl.ocr_excerpt.strip()[:160]}",
+                        statement=f"屏幕可见（{sl.active_sec:.0f}s）：{excerpt[:300]}",
                         confidence=0.95,
                         evidence_ids=[sl.slice_id],
                     )
                 )
-        return facts
-
-    def _deterministic_synthesis(
-        self,
-        *,
-        strategy: str,
-        node: GraphNode,
-        gap: GapScore,
-        causal_path: list[str],
-        concepts: list[str],
-        goal_title: str,
-    ) -> dict[str, str]:
-        concept_str = "、".join(concepts[:4]) if concepts else node.label
-        path_str = " -> ".join(causal_path) if causal_path else f"{node.app_hint}: {node.label}"
-        goal_prefix = f"围绕今日目标「{goal_title}」，" if goal_title else ""
-
-        if strategy == "study_notes":
-            title = f"学习笔记切片：{node.label[:48]}"
-            draft = (
-                f"[待确认草稿] {goal_prefix}在「{path_str}」轨迹中重点接触了 {concept_str} "
-                f"（新颖度 {gap.novelty_score:.2f}，回看 {node.revisit_count} 次）。"
-                f"建议将此处核心定义/公式保留为今日增量笔记。"
-            )
-            next_step = f"复核并补充「{concept_str}」的关键推导或反例。"
-        else:
-            title = f"工作停点胶囊：{node.label[:48]}"
-            draft = (
-                f"[待确认草稿] {goal_prefix}当前跨应用链路停留在「{path_str}」，"
-                f"涉及关键实体：{concept_str}。请确认此处是否为当前停点。"
-            )
-            next_step = f"回到 {node.app_hint} 的「{node.label[:40]}」继续处理 {concept_str}。"
-
-        return {
-            "title": title,
-            "inferred_draft": draft,
-            "next_step": next_step,
-        }
+        return facts[1:] or facts

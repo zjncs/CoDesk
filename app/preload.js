@@ -6,6 +6,12 @@ contextBridge.exposeInMainWorld("codeskElectron", {
   togglePanel: () => ipcRenderer.send("pet:toggle-panel"),
   closePanel: () => ipcRenderer.send("panel:close"),
   showContextMenu: () => ipcRenderer.send("pet:context-menu"),
+  getBackendToken: () => ipcRenderer.invoke("codesk:backend-token"),
   getBackendUrl: () => ipcRenderer.invoke("codesk:backend-url"),
+  openLibrary: () => ipcRenderer.invoke("codesk:open-library"),
+  getCaptureStatus: () => ipcRenderer.invoke("codesk:capture-status"),
+  openScreenSettings: () => ipcRenderer.invoke("codesk:screen-settings"),
+  onCaptureStatus: (callback) => ipcRenderer.on("codesk:capture-status", (_, status) => callback(status)),
+  onPanelOpen: (callback) => ipcRenderer.on("codesk:panel-open", () => callback()),
   getScreenPermission: () => ipcRenderer.invoke("codesk:screen-permission"),
 });

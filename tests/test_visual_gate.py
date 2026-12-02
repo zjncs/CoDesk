@@ -132,7 +132,8 @@ def test_harness_l2_vlm_enriches_event_and_state_exposes_visual_gate(tmp_path: P
         injected_ocr="Fig 1",
     )
     assert len(vlm_calls) == 1
-    assert "[VLM视觉] 检测到红色报错弹窗与架构流程图节点 A->B" in ev1.ocr_text
+    assert ev1.ocr_text == "Fig 1"
+    assert ev1.visual_summary == "检测到红色报错弹窗与架构流程图节点 A->B"
 
     # Frame 2: identical pixels -> L0_SKIP, no second VLM call
     harness.ingest_frame(

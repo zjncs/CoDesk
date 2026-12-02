@@ -27,6 +27,7 @@ class CoDeskStore:
         self._conn.row_factory = sqlite3.Row
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA secure_delete=ON;")
         self._init_schema()
 
     def close(self) -> None:
@@ -76,6 +77,12 @@ class CoDeskStore:
                     exposure_count INTEGER NOT NULL DEFAULT 1,
                     last_seen_ts REAL NOT NULL,
                     user_pinned INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS capsule_learning (
+                    capsule_id TEXT NOT NULL,
+                    concept_key TEXT NOT NULL,
+                    PRIMARY KEY (capsule_id, concept_key)
                 );
 
                 CREATE TABLE IF NOT EXISTS preference_rules (
@@ -153,6 +160,21 @@ class CoDeskStore:
                 ),
             )
             self._conn.commit()
+
+    def session_ids_for_goal(self, goal_title: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT session_id FROM sessions WHERE lower(trim(goal_title)) = ?", (goal_title,)
+            )
+            return {row["session_id"] for row in rows}
+
+    def set_session_goal(self, session_id: str, goal_title: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE sessions SET goal_title = ? WHERE session_id = ?", (goal_title, session_id))
+
+    def delete_session_traces(self, session_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM traces WHERE session_id = ?", (session_id,))
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -280,6 +302,12 @@ class CoDeskStore:
                 return None
             return ThreeTierCapsule.from_dict(json.loads(row["payload_json"]))
 
+    def checkpoint_privacy(self) -> None:
+        with self._lock:
+            busy, _, _ = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                raise RuntimeError("SQLite privacy checkpoint is busy; retry deletion.")
+
     def delete_capsule(self, capsule_id: str) -> bool:
         """Hard-delete a capsule row from SQLite so no text or evidence thumbnails remain."""
         with self._lock:
@@ -322,7 +350,7 @@ class CoDeskStore:
 
     # -- Knowledge Entries --
 
-    def save_knowledge_entry(self, entry: KnowledgeEntry) -> None:
+    def save_knowledge_entry(self, entry: KnowledgeEntry, *, capsule_id: str = "") -> None:
         with self._lock:
             self._conn.execute(
                 """
@@ -344,6 +372,11 @@ class CoDeskStore:
                     1 if entry.user_pinned else 0,
                 ),
             )
+            if capsule_id:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO capsule_learning VALUES (?, ?)",
+                    (capsule_id, entry.concept.strip().lower()),
+                )
             self._conn.commit()
 
     def list_knowledge_entries(self) -> list[KnowledgeEntry]:
@@ -384,6 +417,23 @@ class CoDeskStore:
                 ),
             )
             self._conn.commit()
+
+    def delete_preference_rule(self, rule_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM preference_rules WHERE rule_id = ?", (rule_id,))
+
+    def forget_concepts(self, concepts: set[str], capsule_ids: list[str]) -> set[str]:
+        with self._lock, self._conn:
+            keys = {concept.strip().lower() for concept in concepts}
+            for capsule_id in capsule_ids:
+                rows = self._conn.execute(
+                    "SELECT concept_key FROM capsule_learning WHERE capsule_id = ?", (capsule_id,)
+                )
+                keys.update(row["concept_key"] for row in rows)
+            for key in sorted(keys):
+                self._conn.execute("DELETE FROM knowledge_entries WHERE concept_key = ?", (key,))
+                self._conn.execute("DELETE FROM capsule_learning WHERE concept_key = ?", (key,))
+            return keys
 
     def list_preference_rules(self, scope: str | None = None) -> list[PreferenceRule]:
         with self._lock:

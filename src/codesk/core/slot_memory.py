@@ -239,13 +239,14 @@ class SlotMemoryRouter:
         *,
         max_tokens: int = 1200,
         domains: tuple[str, ...] = VALID_DOMAINS,
+        project: str | None = None,
     ) -> str:
         """Retrieve relevant active/pinned memory slots bounded by ``max_tokens``."""
         q_kw = _keywords(query)
         candidates: list[tuple[float, MemorySlot]] = []
         for dom in domains:
             for s in self._load_slots(dom):
-                if s.status == "archived":
+                if s.status == "archived" or (project is not None and s.title.casefold() != project.casefold()):
                     continue
                 s_kw = _keywords(f"{s.title} {s.summary}")
                 overlap = (len(q_kw & s_kw) / max(1, len(q_kw))) if q_kw else 0.0

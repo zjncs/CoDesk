@@ -1,6 +1,6 @@
 {
   "name": "codesk-desktop-pet",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "description": "CoDesk — Transparent Always-on-Top Desktop Companion Pet (Electron + Python Engine)",
   "main": "main.js",
   "scripts": {
@@ -48,6 +48,10 @@
       {
         "from": "../bin/codesk-ocr",
         "to": "backend/bin/codesk-ocr"
+      },
+      {
+        "from": "../bin/codesk-engine",
+        "to": "backend/engine"
       }
     ],
     "mac": {
@@ -56,7 +60,7 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "extendInfo": {
-        "NSScreenCaptureUsageDescription": "CoDesk 需要屏幕录制权限以在本地提取画面变化与工作停点，所有图像仅在本地处理。",
+        "NSScreenCaptureUsageDescription": "CoDesk 需要录屏权限以识别当前工作。默认在本地处理，只有主动启用云端 AI 才会传输选中的画面。",
         "NSAppleEventsUsageDescription": "CoDesk 需要读取前台应用名与窗口标题，以准确区分浏览器、编辑器和终端的工作轨迹。"
       }
     },

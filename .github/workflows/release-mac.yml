@@ -21,11 +21,13 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Compile native macOS Apple Vision OCR helper
-        run: |
-          mkdir -p bin
-          swiftc -O scripts/codesk_ocr.swift -o bin/codesk-ocr
-          chmod +x bin/codesk-ocr
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Bundle local engine and OCR
+        run: ./scripts/build-mac-backend.sh
 
       - name: Install Electron & electron-builder
         working-directory: app

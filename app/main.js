@@ -1,10 +1,12 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog, desktopCapturer, systemPreferences } = require("electron");
-const { spawn, execFileSync } = require("child_process");
+const { app, BrowserWindow, ipcMain, Menu, Tray, globalShortcut, screen, nativeImage, shell, dialog, desktopCapturer, systemPreferences, powerMonitor } = require("electron");
+const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
+const { randomBytes } = require("crypto");
 
 const BACKEND_PORT = 8895;
+const APP_TOKEN = randomBytes(32).toString("hex");
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const BACKEND_ROOT = app.isPackaged
   ? path.join(process.resourcesPath, "backend")
@@ -47,14 +49,18 @@ function resolvePython() {
   return "python3";
 }
 
-const MIN_API_REVISION = 2;
+const MIN_API_REVISION = 3;
 
 function checkHealth() {
   return new Promise((resolve) => {
-    const req = http.get(`${BACKEND_URL}/api/health`, { timeout: 900 }, (res) => {
+    const req = http.get(`${BACKEND_URL}/api/health`, { timeout: 900, headers: { "X-CoDesk-Token": APP_TOKEN } }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
       res.on("end", () => {
+        if (res.statusCode === 401 || res.statusCode === 403) {
+          resolve("stale");
+          return;
+        }
         if (res.statusCode !== 200) {
           resolve("down");
           return;
@@ -84,11 +90,9 @@ async function ensureBackendRunning() {
   if (health === "compatible") {
     return true;
   }
-  if (health === "stale" && process.platform === "darwin") {
-    try {
-      execFileSync("pkill", ["-f", `run\\.py.*--port ${BACKEND_PORT}`], { stdio: "ignore" });
-      await new Promise((r) => setTimeout(r, 500));
-    } catch (_) {}
+  if (health === "stale") {
+    dialog.showErrorBox("CoDesk", "已有旧版引擎在运行。请先退出旧版 CoDesk。");
+    return false;
   }
   const py = resolvePython();
   const dataDir = getDataDir();
@@ -97,10 +101,12 @@ async function ensureBackendRunning() {
   const logPath = path.join(dataDir, "backend.log");
   let stderrTail = "";
 
+  const bundled = path.join(BACKEND_ROOT, "engine", "codesk-engine");
+  const useBundled = app.isPackaged && fs.existsSync(bundled);
   backendProc = spawn(
-    py,
+    useBundled ? bundled : py,
     [
-      runPy,
+      ...(useBundled ? [] : [runPy]),
       "--serve",
       "--port",
       String(BACKEND_PORT),
@@ -113,6 +119,7 @@ async function ensureBackendRunning() {
       cwd: dataDir,
       env: {
         ...process.env,
+        CODESK_APP_TOKEN: APP_TOKEN,
         PYTHONPATH: path.join(BACKEND_ROOT, "src"),
         ...(fs.existsSync(ocrBin) ? { CODESK_OCR_BIN: ocrBin } : {}),
       },
@@ -121,6 +128,7 @@ async function ensureBackendRunning() {
   );
 
   const logStream = fs.createWriteStream(logPath, { flags: "a" });
+  backendProc.on("error", (err) => logStream.write(`[backend] ${err.code || err.name}\n`));
   backendProc.stdout?.pipe(logStream);
   backendProc.stderr?.on("data", (chunk) => {
     const s = chunk.toString();
@@ -250,6 +258,7 @@ function togglePanel(forceState) {
   if (next) {
     positionPanelNearPet();
     panelWin.show();
+    panelWin.webContents.send("codesk:panel-open");
     panelWin.focus();
   } else {
     panelWin.hide();
@@ -257,61 +266,23 @@ function togglePanel(forceState) {
 }
 
 function buildContextMenu() {
-  return Menu.buildFromTemplate([
-    { label: panelVisible ? "收起 CoDesk 卡片" : "打开 CoDesk 卡片", click: () => togglePanel() },
-    { type: "separator" },
-    {
-      label: "开始实时桌面陪伴",
-      click: () => {
-        http.request(`${BACKEND_URL}/api/session/start`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        }).end(JSON.stringify({ strategy: "auto", capture_mode: "pixel_plus_ax" }));
-      },
-    },
-    {
-      label: "暂停 / 恢复陪伴",
-      click: async () => {
-        http.get(`${BACKEND_URL}/api/state`, (res) => {
-          let raw = "";
-          res.on("data", (c) => (raw += c));
-          res.on("end", () => {
-            try {
-              const st = JSON.parse(raw);
-              const endpoint = st.session_status === "paused" ? "/api/session/resume" : "/api/session/pause";
-              http.request(`${BACKEND_URL}${endpoint}`, { method: "POST" }).end();
-            } catch (_) {}
-          });
-        }).on("error", () => {});
-      },
-    },
-    {
-      label: "结束本轮并生成笔记/停点",
-      click: () => {
-        http.request(`${BACKEND_URL}/api/session/end`, { method: "POST" }).end();
+  const items = [
+    { label: "打开 CoDesk", click: () => togglePanel(true) },
+    { label: "暂停或继续看屏", click: async () => {
+      const state = await httpGetJson(`${BACKEND_URL}/api/health`);
+      if (state?.session_status === "active") {
+        await httpPostJson(`${BACKEND_URL}/api/session/pause`, {});
+        await httpPostJson(`${BACKEND_URL}/api/settings`, { resume_capture: false });
+      } else {
         togglePanel(true);
-      },
-    },
-    { type: "separator" },
-    {
-      label: "开发者调试日志 (Debug Trace)",
-      click: () => shell.openExternal(`${BACKEND_URL}/debug`),
-    },
-    {
-      label: "打开 macOS 录屏权限设置",
-      click: () => shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"),
-    },
-    { type: "separator" },
-    {
-      label: "显示 / 隐藏桌宠",
-      click: () => {
-        if (!petWin) return;
-        if (petWin.isVisible()) petWin.hide();
-        else petWin.show();
-      },
-    },
+      }
+    } },
     { label: "退出 CoDesk", click: () => app.quit() },
-  ]);
+  ];
+  if (process.env.CODESK_DEBUG === "1") {
+    items.splice(2, 0, { label: "开发者日志", click: () => shell.openExternal(`${BACKEND_URL}/debug?token=${APP_TOKEN}`) });
+  }
+  return Menu.buildFromTemplate(items);
 }
 
 function setupTray() {
@@ -349,6 +320,7 @@ ipcMain.on("pet:context-menu", () => {
 });
 
 ipcMain.handle("codesk:backend-url", () => BACKEND_URL);
+ipcMain.handle("codesk:backend-token", () => APP_TOKEN);
 ipcMain.handle("codesk:screen-permission", async () => {
   if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
     let status = systemPreferences.getMediaAccessStatus("screen");
@@ -368,7 +340,7 @@ ipcMain.handle("codesk:screen-permission", async () => {
 
 function httpGetJson(url) {
   return new Promise((resolve) => {
-    const req = http.get(url, { timeout: 1200 }, (res) => {
+    const req = http.get(url, { timeout: 1200, headers: { "X-CoDesk-Token": APP_TOKEN } }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
       res.on("end", () => {
@@ -396,9 +368,10 @@ function httpPostJson(url, payload) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "X-CoDesk-Token": APP_TOKEN,
           "Content-Length": data.length,
         },
-        timeout: 4000,
+        timeout: 12000,
       },
       (res) => {
         res.resume();
@@ -417,6 +390,23 @@ function httpPostJson(url, payload) {
 
 let captureInFlight = false;
 let captureInterval = null;
+let captureStatus = "waiting";
+let screenLocked = false;
+
+function reportCapture(status) {
+  if (captureStatus === status) return;
+  captureStatus = status;
+  fs.appendFile(path.join(getDataDir(), "backend.log"), `[${new Date().toISOString()}] capture: ${status}\n`, () => {});
+  for (const win of [petWin, panelWin]) {
+    if (win && !win.isDestroyed()) win.webContents.send("codesk:capture-status", status);
+  }
+}
+
+ipcMain.handle("codesk:capture-status", () => captureStatus);
+ipcMain.handle("codesk:open-library", () => shell.openPath(path.join(getDataDir(), "memory")));
+ipcMain.handle("codesk:screen-settings", () => shell.openExternal(
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+));
 
 function startElectronCaptureLoop() {
   if (captureInterval) clearInterval(captureInterval);
@@ -425,40 +415,86 @@ function startElectronCaptureLoop() {
     captureInFlight = true;
     try {
       const health = await httpGetJson(`${BACKEND_URL}/api/health`);
-      if (!health || health.session_status !== "active") {
-        return;
-      }
+      if (!health) return reportCapture("engine_unavailable");
+      if (screenLocked) return reportCapture("locked");
+      if (health.session_status !== "active") return reportCapture("paused");
       if (process.platform === "darwin" && typeof systemPreferences.getMediaAccessStatus === "function") {
         if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
-          return;
+          return reportCapture("permission_required");
         }
       }
       const sources = await desktopCapturer.getSources({
         types: ["screen"],
         thumbnailSize: { width: 1280, height: 720 },
       });
-      if (!sources || !sources.length) return;
-      const jpg = sources[0].thumbnail.toJPEG(78);
-      if (!jpg || !jpg.length) return;
-      await httpPostJson(`${BACKEND_URL}/api/frame/ingest`, {
+      const selection = sources.find((source) => source.display_id === String(screen.getPrimaryDisplay().id)) || sources[0];
+      if (!selection || selection.thumbnail.isEmpty()) return reportCapture("no_frame");
+      const jpg = selection.thumbnail.toJPEG(78);
+      if (!jpg.length) return reportCapture("no_frame");
+      if (screenLocked) return reportCapture("locked");
+      const accepted = await httpPostJson(`${BACKEND_URL}/api/frame/ingest`, {
         image_b64: jpg.toString("base64"),
+        session_id: health.session_id,
+        idle_seconds: powerMonitor.getSystemIdleTime(),
       });
+      reportCapture(accepted ? "capturing" : "frame_rejected");
     } catch (_) {
-      // ignore transient capture errors
+      reportCapture("capture_failed");
     } finally {
       captureInFlight = false;
     }
   }, 2000);
 }
 
-app.whenReady().then(async () => {
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) app.quit();
+app.on("second-instance", () => togglePanel(true));
+
+if (primaryInstance) app.whenReady().then(async () => {
   if (process.platform === "darwin" && app.dock) {
     app.dock.hide();
   }
-  await ensureBackendRunning();
+  const available = await ensureBackendRunning();
   createPetWindow();
   createPanelWindow();
   setupTray();
+  if (available) {
+    const settings = await httpGetJson(`${BACKEND_URL}/api/settings`);
+    const state = await httpGetJson(`${BACKEND_URL}/api/state`);
+    if (settings?.resume_capture && state?.session_status === "idle") {
+      await httpPostJson(`${BACKEND_URL}/api/session/start`, {
+        goal: state.daily_goal || "",
+        capture_mode: "pixel_plus_ax",
+        target_minutes: state.goals?.findLast((goal) => goal.title === state.daily_goal)?.target_minutes || 60,
+      });
+    }
+  }
+  let suspendedSession = "";
+  let privacyTransition = Promise.resolve();
+  const suspendCapture = () => {
+    screenLocked = true;
+    privacyTransition = privacyTransition.then(async () => {
+      const health = await httpGetJson(`${BACKEND_URL}/api/health`);
+      if (health?.session_status === "active" && await httpPostJson(`${BACKEND_URL}/api/session/pause`, {})) {
+        suspendedSession = health.session_id;
+        reportCapture("locked");
+      }
+    });
+  };
+  const restoreCapture = () => {
+    screenLocked = false;
+    privacyTransition = privacyTransition.then(async () => {
+      const health = suspendedSession && await httpGetJson(`${BACKEND_URL}/api/health`);
+      if (!screenLocked && health?.session_id === suspendedSession && health?.session_status === "paused") {
+        await httpPostJson(`${BACKEND_URL}/api/session/resume`, {});
+      }
+      suspendedSession = "";
+    });
+  };
+  powerMonitor.on("lock-screen", suspendCapture);
+
+  powerMonitor.on("unlock-screen", restoreCapture);
+
   startElectronCaptureLoop();
 
   globalShortcut.register("CommandOrControl+Shift+Space", () => {

@@ -134,9 +134,11 @@ class LocalOCREngine:
             elapsed = (time.perf_counter() - started) * 1000.0
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout.strip())
+                clean_blocks = self._filter_ocr_blocks(list(data.get("blocks", [])))
+                clean_text = "\n".join(b["text"] for b in clean_blocks) if clean_blocks else str(data.get("text", ""))
                 return OCRResult(
-                    text=str(data.get("text", "")),
-                    blocks=list(data.get("blocks", [])),
+                    text=clean_text,
+                    blocks=clean_blocks,
                     engine="macos_swift_vision",
                     latency_ms=elapsed,
                 )
@@ -150,6 +152,34 @@ class LocalOCREngine:
                     tmp_path.unlink(missing_ok=True)
                 except Exception:
                     pass
+
+    @staticmethod
+    def _filter_ocr_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop macOS menu bar / Dock chrome and low-confidence icon gibberish."""
+        kept: list[dict[str, Any]] = []
+        for b in blocks:
+            txt = str(b.get("text", "")).strip()
+            if not txt:
+                continue
+            conf = float(b.get("confidence", 1.0))
+            if conf < 0.50:
+                continue
+            bbox = b.get("bbox")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                top_y = float(bbox[1])
+                height = float(bbox[3])
+                if top_y < 0.035 and height < 0.04:
+                    continue
+                if top_y > 0.945 and height < 0.05:
+                    continue
+            kept.append(b)
+        kept.sort(
+            key=lambda b: (
+                round(float(b["bbox"][1]) / 0.018) if isinstance(b.get("bbox"), (list, tuple)) and len(b["bbox"]) == 4 else 0,
+                float(b["bbox"][0]) if isinstance(b.get("bbox"), (list, tuple)) and len(b["bbox"]) == 4 else 0.0,
+            )
+        )
+        return kept
 
     def _extract_macos_vision(
         self, image_bytes: bytes, started: float
@@ -191,12 +221,22 @@ class LocalOCREngine:
                     continue
                 conf = float(top.confidence())
                 lines.append(snippet)
-                blocks.append({"text": snippet, "confidence": round(conf, 3)})
+                box = obs.boundingBox()
+                blocks.append({
+                    "text": snippet,
+                    "confidence": round(conf, 3),
+                    "bbox": [
+                        float(box.origin.x), 1.0 - float(box.origin.y + box.size.height),
+                        float(box.size.width), float(box.size.height),
+                    ],
+                })
 
             elapsed = (time.perf_counter() - started) * 1000.0
+            clean_blocks = self._filter_ocr_blocks(blocks)
+            clean_text = "\n".join(b["text"] for b in clean_blocks) if clean_blocks else "\n".join(lines)
             return OCRResult(
-                text="\n".join(lines),
-                blocks=blocks,
+                text=clean_text,
+                blocks=clean_blocks,
                 engine="macos_vision",
                 latency_ms=elapsed,
             )

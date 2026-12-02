@@ -96,6 +96,37 @@ class MarkdownMemoryVault:
                     path.write_text(remaining_text + "\n", encoding="utf-8")
         return removed
 
+    def write_skill(self, capsule: ThreeTierCapsule, trajectory: dict) -> Path:
+        folder = self.root / "skills" / capsule.capsule_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "SKILL.md"
+        stages = {
+            "error": "定位报错", "reference": "查找同一问题的参考资料",
+            "edit": "回到编辑器修正", "success": "重新运行检查并核对结果",
+        }
+        steps = "\n".join(
+            f"{i}. {stages[step['kind']]}（{step['app']}）"
+            + (f"。当时的窗口：{step['title'][:120]}" if step["title"] else "")
+            for i, step in enumerate(trajectory["steps"], 1)
+        )
+        body = capsule.confirmed_stop_point or capsule.title
+        path.write_text(
+            f"---\nname: {capsule.capsule_id.replace('_', '-')}\ndescription: Reuse a confirmed troubleshooting workflow when a similar issue recurs.\n---\n\n"
+            f"# 已验证的排错流程\n\n{body}\n\n{steps}\n\n复用时先确认报错和项目一致，再执行目标项目的验证。\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def remove_skill(self, capsule_id: str) -> None:
+        folder = self.root / "skills" / capsule_id
+        (folder / "SKILL.md").unlink(missing_ok=True)
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+
+    def rebuild_reports(self, daily_kb) -> None:
+        for path in self.daily_dir.glob("*.md"):
+            self.write_daily_report(daily_kb.generate_daily_report(date_str=path.stem))
+
     def list_files(self) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         for path in sorted(self.root.rglob("*.md")):

@@ -1,84 +1,41 @@
 # CoDesk
 
-**桌面实时陪伴桌宠与认知沉淀引擎 · Desktop Companion Pet & Implicit-Salience Semantic Diff Engine**
+CoDesk 是 macOS 上常驻的 Electron 桌宠。为今天的任务设定目标和时长后，桌宠可以根据可观察的桌面活动给出低打扰提示，记下工作进展，并在下次打开时帮你接着做。
 
-CoDesk 是一个采用 **Electron 透明置顶桌宠壳（`app/`）+ Python 本地感知与 Agent 核心引擎（`src/codesk/`）** 构建的桌面实时陪伴产品。屏幕抽帧、脏矩形差分、Apple Vision OCR、SQLite 索引与 Markdown 记忆均在本地运行；**启用本地 Ollama 或离线模式时完全本地化**，启用云端大模型（DashScope / OpenAI 兼容）时仅将脱敏后的文本上下文发送至用户自行配置的模型接口。
+## 桌面体验
 
----
+- 点桌宠或按 ⌘⇧Space，设定目标和时长。首次开始需要 macOS 录屏授权。桌宠会显示是否在看屏，锁屏时暂停。
+- 在「继续工作」看上次做到哪、下一步和相关线索。可以保存或修正这一步，也可以记住今后的提示偏好。
+- 「问一下」带上最近屏幕文字和当前项目的记忆。默认本地处理，设置里可主动启用云端 AI。
+- 「回顾」显示排版后的日报、未完事项和可复用的排错流程。文件保存在 CoDesk 数据目录的 memory 文件夹，已确认的排错流程可导出为 SKILL.md。
+- 「设置」可开启下次打开后继续看屏，或删除本地记录。删除可能清除同一段会话的派生笔记。已提交给云端模型的数据由服务商管理。
 
-## 核心架构与特性
+## 感知与研究
 
-1. **纯透明置顶桌宠形态（`app/`）**
-   - 无边框透明置顶、空白区鼠标穿透、自由拖拽、眼神跟随光标与状态微动作（静默陪伴 / 记笔记 / 休眠未知 / 轻气泡提示）。
-   - 左键点击桌宠或按 `Cmd+Shift+Space` 呼出极简毛玻璃卡片：**笔记停点 / 零解释快聊 / Markdown 记忆日报 / 三档模型与权限设置**。
-   - 右键桌宠或顶部 `🐾 CoDesk` 菜单栏可一键打开独立开发者调试台（`http://127.0.0.1:8895/debug`）与 macOS 录屏权限设置。
-2. **三阶段本地计算管线（`src/codesk/core/`）**
-   - **隐式显著性跨应用工作语义图（`workspace_graph.py`）**：按 `dwell_sec * (1 + change_density) * (1 + log1p(revisit_count))` 量化关注热力并建立跨应用因果边。
-   - **个人认知增量过滤 + Semantic Diff 胶囊（`cognitive_gap.py`、`semantic_diff.py`）**：衰减已熟知概念、高亮卡壳盲区、裁剪局部原图切片，严格按 `OBS`（屏幕证据）/ `INF`（待核验草稿）/ `CONF`（用户确认）输出，静态或证据不足保留 `UNKNOWN`。
-   - **可审计 Markdown 记忆库 + `MemoryCurator`（`markdown_memory.py`、`curator.py`、`daily_kb.py`）**：自动归并沉淀为人类直接可读可改的 `output/memory/{daily,topics,rules.md}`。
-3. **三档模型路由与原生 Apple Vision OCR（`config/settings.py`、`adapters/model_router.py`、`scripts/codesk_ocr.swift`）**
-   - `Vision`（看屏）/ `Chat`（对话）/ `Memory`（记忆整理）分开配置，支持 DashScope / OpenAI-compatible / Ollama，修改设置后热生效。
-   - 内置原生 macOS Swift `Vision.framework` 离线 OCR 编译源码（`scripts/codesk_ocr.swift`）。
+低成本路径在本地比较画面变化，结合前台应用、窗口信息和 Apple Vision OCR。视觉模型仅在变化和文字信息满足升级条件时调用。启用云端 AI 后，该路径可上传压缩画面及屏幕文字，默认关闭。
 
----
+跨应用语义图用停留、切换和回访构建工作轨迹。时间与内容相符的报错、参考资料、编辑以及同一检查的成功输出，可形成一个待核验的排错解释。有限的桌面偏离信号只触发询问，静止、离席和无法区分的活动保留为未知。屏幕上的检查通过只说明这项检查，任务整体是否完成仍由用户确认。
 
-## 目录结构
+项目续接按目标标题匹配，快聊有上下文预算及项目记忆检索。开发调试入口需显式设置 CODESK_DEBUG=1。合成回放和自动化测试可验证机制，真实用户效果仍需实测。
 
-```text
-CoDesk/
-├── app/                         # Electron 透明置顶桌宠 + 毛玻璃工作卡片
-├── src/codesk/
-│   ├── config/                  # 持久化设置与三档模型配置 (~/.codesk/settings.json)
-│   ├── sensing/                 # 桌面录屏、脏矩形差分、Apple Vision OCR、可选 AX 树
-│   ├── core/                    # workspace_graph, cognitive_gap, semantic_diff, grounding,
-│   │                            # markdown_memory, curator, daily_kb, privacy, harness, strategies/
-│   ├── adapters/                # model_router (Vision/Chat/Memory), llm, store (SQLite)
-│   └── server/                  # FastAPI + WebSocket 守护引擎 + 开发者 /debug 控制台
-├── scripts/codesk_ocr.swift     # 原生 macOS Apple Vision OCR 源码
-├── eval/                        # 严格因果回放 (<= t) 与单帧/多帧/Direct Prompt 消融
-├── tests/                       # 全量无硬件自动化测试 (17 passed)
-└── docs/                        # 完整技术架构与项目方案
-```
+## 本地运行与打包
 
----
-
-## 快速开始
-
-### 1. 安装 Python 核心引擎与原生 macOS Vision OCR
-
-```bash
+~~~bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-
-# 可选（macOS）：编译原生 Apple Vision OCR 助手
+.venv/bin/pip install -e ".[dev]"
 mkdir -p bin
 swiftc -O scripts/codesk_ocr.swift -o bin/codesk-ocr -framework Vision -framework AppKit -framework Foundation
-```
+npm --prefix app ci
+npm --prefix app start
+~~~
 
-### 2. 启动 Electron 透明桌宠（自动拉起后台 Python 引擎）
+~~~bash
+.venv/bin/python -m pytest
+PYTHONPATH=src .venv/bin/python eval/ablation_frames.py
+./scripts/build-mac-backend.sh
+npm --prefix app run dist:mac
+~~~
 
-```bash
-cd app
-npm install
-npm start
-```
+安装包输出在 dist-release，包含 Electron、Python 引擎及原生 OCR，无需在用户机器上另外安装 Python。打包应在目标 Mac 架构上执行。本地构建使用 ad-hoc 签名，公开分发所用的 Developer ID 签名和 Apple 公证需单独配置。
 
-### 3. 运行离线测试与消融评测
-
-```bash
-# 全量无硬件单元测试
-PYTHONPATH=src pytest -q
-
-# 合成多应用会话回放
-PYTHONPATH=src python run.py --demo-replay
-
-# 严格因果回放与帧采样消融 (S1 / S2 / Direct Prompt / C1)
-PYTHONPATH=src python eval/ablation_frames.py
-```
-
----
-
-## 文档
-
-- 完整技术架构与项目方案：[docs/CoDesk_技术架构与项目方案.md](docs/CoDesk_技术架构与项目方案.md)
+早期技术设计见 [技术架构与项目方案](docs/CoDesk_技术架构与项目方案.md)。

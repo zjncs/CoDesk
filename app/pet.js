@@ -18,16 +18,24 @@ const GEM_COLORS = {
 
 const STATE_LABELS = {
   IDLE: "待机",
-  COMPANION_QUIET: "正在采集",
-  NOTING_DIFF: "已记下",
-  UNKNOWN_REST: "已暂停",
-  SPEAKING_CUE: "待确认",
-  CELEBRATE: "已确认",
+  COMPANION_QUIET: "陪伴中",
+  NOTING_DIFF: "陪伴中",
+  UNKNOWN_REST: "安静陪伴",
+  SPEAKING_CUE: "陪伴中",
+  CELEBRATE: "已记下",
 };
 
 let bubbleTimer = null;
-let noteResetTimer = null;
-let pendingDraftCount = 0;
+let captureStatus = "waiting";
+const captureLabels = {
+  permission_required: "需要录屏授权",
+  paused: "未在看屏",
+  locked: "锁屏时已暂停",
+  engine_unavailable: "引擎未连接",
+  no_frame: "等待画面",
+  capture_failed: "暂时无法看屏",
+  frame_rejected: "画面未送达",
+};
 let sessionStatus = "idle";
 let dragging = false;
 let moved = false;
@@ -50,13 +58,7 @@ function setPetState(stateName, cueText, badgeOverride) {
   eyesOpen.style.display = sleeping ? "none" : "block";
   eyesClosed.style.display = sleeping ? "block" : "none";
   if (statusPillText) {
-    let label = badgeOverride || STATE_LABELS[s] || "待机";
-    if (!badgeOverride && s === "COMPANION_QUIET" && pendingDraftCount > 0) {
-      label = `正在采集 · ${pendingDraftCount}待确认`;
-    } else if (!badgeOverride && s === "IDLE" && pendingDraftCount > 0) {
-      label = `${pendingDraftCount}条待确认`;
-    }
-    statusPillText.textContent = label;
+    statusPillText.textContent = badgeOverride || captureLabels[captureStatus] || STATE_LABELS[s] || "待机";
   }
   if (cueText) showBubble(cueText);
 }
@@ -64,8 +66,6 @@ function setPetState(stateName, cueText, badgeOverride) {
 function applyHubState(st) {
   if (!st) return;
   sessionStatus = st.session_status || st.status || "idle";
-  const caps = Array.isArray(st.capsules) ? st.capsules : [];
-  pendingDraftCount = caps.filter((c) => c.status === "draft").length;
   let derivedState = st.pet_state || "IDLE";
   if (sessionStatus === "paused") {
     derivedState = "UNKNOWN_REST";
@@ -134,9 +134,10 @@ hitbox.addEventListener("contextmenu", (e) => {
 // Connect to local Python CoDesk engine WebSocket
 async function connectBackend() {
   const baseUrl = (await window.codeskElectron?.getBackendUrl()) || "http://127.0.0.1:8895";
-  const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/live";
+  const token = (await window.codeskElectron?.getBackendToken()) || "";
+  const wsUrl = baseUrl.replace(/^http/, "ws") + `/ws/live?token=${encodeURIComponent(token)}`;
 
-  fetch(`${baseUrl}/api/state`)
+  fetch(`${baseUrl}/api/state?desktop=true`, { headers: { "X-CoDesk-Token": token } })
     .then((r) => r.json())
     .then((st) => {
       applyHubState(st);
@@ -156,20 +157,18 @@ async function connectBackend() {
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "pet_state" && msg.data) {
-          setPetState(msg.data.pet_state, msg.data.cue);
+          setPetState(msg.data.pet_state);
         } else if (msg.type === "state" && msg.data) {
           applyHubState(msg.data);
-        } else if (msg.type === "cue" && msg.data?.text) {
+        } else if (msg.type === "task_cue" && msg.data?.text) {
           setPetState("SPEAKING_CUE", msg.data.text);
         } else if (msg.type === "capsule" && msg.data) {
           if (msg.data.status === "deleted") {
             setPetState(sessionStatus === "active" ? "COMPANION_QUIET" : "IDLE", "已删去卡片", "已清理");
           } else {
-            setPetState("NOTING_DIFF", `已记下：${(msg.data.title || "新停点").slice(0, 18)}`, "已记下");
-            if (noteResetTimer) clearTimeout(noteResetTimer);
-            noteResetTimer = setTimeout(() => {
-              if (sessionStatus === "active") setPetState("COMPANION_QUIET");
-            }, 4200);
+            if (msg.data.status === "confirmed" || msg.data.status === "edited") {
+              setPetState("CELEBRATE", "已记下，下次可以接着做。");
+            }
           }
         }
       } catch (_) {}
@@ -179,4 +178,11 @@ async function connectBackend() {
   openWS();
 }
 
+function applyCaptureStatus(status) {
+  captureStatus = status;
+  if (status !== "capturing") setPetState("IDLE", "", captureLabels[status] || "准备看屏");
+  else if (sessionStatus === "active") setPetState("COMPANION_QUIET");
+}
+window.codeskElectron?.getCaptureStatus().then(applyCaptureStatus);
+window.codeskElectron?.onCaptureStatus(applyCaptureStatus);
 connectBackend();

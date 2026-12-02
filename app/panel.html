@@ -1,92 +1,90 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <title>CoDesk Panel</title>
-  <link rel="stylesheet" href="panel.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src http://127.0.0.1:8895 ws://127.0.0.1:8895; style-src 'self'">
+  <title>CoDesk</title>
+  <link rel="stylesheet" href="panel.css">
 </head>
 <body>
   <div class="card-shell">
     <header class="card-header">
-      <div class="title-row">
-        <span class="dot" id="statusDot"></span>
-        <strong>CoDesk 桌宠工作台</strong>
-        <span class="timer" id="timerLabel">00:00</span>
-      </div>
-      <div class="header-actions">
-        <button id="sessionBtn" class="btn primary">开始陪伴</button>
-        <button id="pauseBtn" class="btn ghost hidden">暂停</button>
-        <button id="closeBtn" class="btn icon" title="收起 (Esc)">✕</button>
-      </div>
+      <div class="title-row"><span class="dot" id="statusDot"></span><strong>CoDesk</strong><span id="captureLabel" role="status">准备中</span></div>
+      <button id="closeBtn" class="btn icon header-actions" aria-label="收起">×</button>
     </header>
-
-    <form id="goalForm" class="goal-bar">
-      <input id="goalInput" type="text" placeholder="今日目标（如：看完机器学习第3讲并记笔记）" />
-      <button type="submit" class="btn small">设定</button>
-    </form>
-
-    <nav class="tabs">
-      <button class="tab active" data-tab="capsules">笔记停点</button>
-      <button class="tab" data-tab="chat">快聊</button>
-      <button class="tab" data-tab="daily">记忆日报</button>
+    <nav class="tabs" aria-label="CoDesk">
+      <button class="tab active" data-tab="work">继续工作</button>
+      <button class="tab" data-tab="chat">问一下</button>
+      <button class="tab" data-tab="daily">回顾</button>
       <button class="tab" data-tab="settings">设置</button>
     </nav>
-
     <main class="tab-body">
-      <section id="tab-capsules" class="pane active">
-        <div id="resumptionBanner" class="cap-card hidden" style="margin-bottom:8px;border-color:rgba(56,189,248,0.35);background:rgba(56,189,248,0.08);">
-          <div class="cap-title"><span>上次工作续接</span><span class="pill">Resumption</span></div>
-          <div id="resumptionBody" class="cap-inf"></div>
+      <section id="tab-work" class="pane active">
+        <form id="goalForm" class="goal-bar task-form">
+          <label for="goalInput">想做什么</label>
+          <div class="task-fields">
+            <input id="goalInput" type="text" placeholder="例如：修复登录页的报错" required maxlength="160">
+            <input id="goalMinutes" type="number" min="1" max="720" value="30" aria-label="目标时长（分钟）">
+            <span>分钟</span>
+          </div>
+          <div class="task-controls">
+            <button id="sessionBtn" class="btn primary" type="submit">开始陪伴</button>
+            <button id="newTaskBtn" class="btn hidden" type="button">换个任务</button>
+            <span id="timerLabel" aria-live="off"></span>
+          </div>
+        </form>
+        <div id="taskCue" class="cap-card hidden">
+          <p id="taskCueText"></p>
+          <button id="dismissCue" class="btn small">暂时不用提醒</button>
         </div>
-        <div id="capsuleList" class="list-col">
-          <div class="empty">点击「开始陪伴」后，后台将静默监测选定桌面并自动生成三层认知胶囊（OBS / INF / CONF）。</div>
+        <div id="resumptionBanner" class="cap-card hidden">
+          <h2 id="resumptionTitle">接着做</h2>
+          <p id="resumptionBody"></p>
+          <p id="nextStep" class="report-note"></p>
+          <details id="evidenceBox" class="hidden"><summary>当时的线索</summary><ul id="evidenceList"></ul></details>
+          <form id="savePointForm" class="hidden">
+            <label for="pointText">记下做到哪了</label>
+            <input id="pointText" maxlength="280">
+            <details><summary>以后怎么提醒我</summary>
+              <label for="preferenceText">记住我的偏好</label>
+              <input id="preferenceText" maxlength="180" placeholder="例如：先说下一步，再给背景">
+            </details>
+            <button id="savePoint" type="submit" class="btn small">保存这一步</button>
+          </form>
         </div>
+        <div id="trajectory" class="cap-card hidden"></div>
       </section>
-
       <section id="tab-chat" class="pane">
-        <div id="chatFeed" class="chat-feed">
-          <div class="empty">卡壳时直接问我，我会自动带上你刚才的屏幕上下文。</div>
-        </div>
+        <div id="chatFeed" class="chat-feed" aria-live="polite"></div>
         <form id="chatForm" class="chat-input-row">
-          <input id="chatInput" type="text" placeholder="随口问一句…" autocomplete="off" />
+          <input id="chatInput" type="text" placeholder="问问屏幕上的事…" autocomplete="off" maxlength="1500" required>
           <button type="submit" class="btn primary small">发送</button>
         </form>
       </section>
-
-      <section id="tab-daily" class="pane">
-        <div class="daily-actions">
-          <button id="refreshDailyBtn" class="btn small">刷新日报</button>
-          <button id="curateBtn" class="btn small primary">同步 Markdown 记忆</button>
-          <button id="redactBtn" class="btn small danger">删近60s</button>
-        </div>
-        <pre id="dailyReportBox" class="report-pre">暂无今日日报数据。</pre>
-      </section>
-
+      <section id="tab-daily" class="pane"><div id="dailyReportBox" class="report-content">正在加载回顾…</div></section>
       <section id="tab-settings" class="pane">
-        <div class="cap-card" style="margin-bottom:8px;">
-          <div class="cap-title"><span>系统权限自检</span><span id="permBadge" class="pill">检查中</span></div>
-          <div id="permDetail" class="cap-obs">点击刷新检测 macOS 录屏与 Apple Vision OCR 状态</div>
-          <div class="cap-actions">
-            <button id="checkPermBtn" class="btn small">重新检测权限</button>
+        <form id="settingsForm" class="cap-card">
+          <h2>看屏与隐私</h2>
+          <p id="permDetail">正在检查录屏权限</p>
+          <button id="permissionBtn" type="button" class="btn small">打开录屏权限设置</button>
+          <label class="check-row"><input id="resumeInput" type="checkbox"> 下次打开后继续看屏</label>
+          <label class="check-row"><input id="cloudInput" type="checkbox"> 使用云端 AI（会发送选中的画面和文字）</label>
+          <label for="apiKeyInput">云端 API Key</label>
+          <input id="apiKeyInput" type="password" placeholder="留空沿用已有配置" autocomplete="off">
+          <button type="submit" class="btn small primary">保存设置</button>
+        </form>
+        <div class="cap-card">
+          <h2>删除本地记录</h2>
+          <p class="report-note">删除最近一段活动时间及其派生记录。</p>
+          <div class="task-fields">
+            <input id="redactMinutes" type="number" min="1" max="1440" value="1" aria-label="要删除的分钟数">
+            <button id="redactBtn" class="btn small danger">删除这几分钟</button>
           </div>
         </div>
-        <form id="settingsForm" class="cap-card">
-          <div class="cap-title"><span>三档模型路由（Vision / Chat / Memory）</span></div>
-          <label class="cap-obs">API Key（DashScope / OpenAI 兼容，留空则沿用环境变量）</label>
-          <input id="apiKeyInput" type="password" placeholder="sk-..." style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
-          <label class="cap-obs">Vision 模型（看屏）</label>
-          <input id="visionModelInput" type="text" placeholder="qwen-vl-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
-          <label class="cap-obs">Chat 模型（对话）</label>
-          <input id="chatModelInput" type="text" placeholder="qwen-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
-          <label class="cap-obs">Memory 模型（记忆整理）</label>
-          <input id="memoryModelInput" type="text" placeholder="qwen-plus" style="background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:6px;padding:5px 8px;color:#fff;font-size:12px;" />
-          <div class="cap-actions">
-            <button type="submit" class="btn small primary">保存配置</button>
-            <span id="saveToast" class="cap-obs"></span>
-          </div>
-        </form>
       </section>
     </main>
+    <div id="feedback" class="feedback hidden" role="status"></div>
   </div>
   <script src="panel.js"></script>
 </body>

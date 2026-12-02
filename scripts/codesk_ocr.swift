@@ -26,19 +26,38 @@ let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 do {
     try handler.perform([request])
     let observations = request.results ?? []
-    var lines: [String] = []
-    var blocks: [[String: Any]] = []
+    var rawBlocks: [(topY: Double, minX: Double, text: String, conf: Double, bbox: [Double])] = []
     for obs in observations {
         if let candidate = obs.topCandidates(1).first {
             let txt = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !txt.isEmpty {
-                lines.append(txt)
-                blocks.append([
-                    "text": txt,
-                    "confidence": Double(candidate.confidence)
-                ])
-            }
+            let conf = Double(candidate.confidence)
+            let topY = 1.0 - Double(obs.boundingBox.maxY)
+            let minX = Double(obs.boundingBox.minX)
+            let width = Double(obs.boundingBox.width)
+            let height = Double(obs.boundingBox.height)
+            // Skip macOS top menu bar, bottom Dock, and low-confidence icon gibberish
+            if txt.isEmpty || conf < 0.50 { continue }
+            if topY < 0.035 && height < 0.04 { continue }
+            if topY > 0.945 && height < 0.05 { continue }
+            rawBlocks.append((topY, minX, txt, conf, [minX, topY, width, height]))
         }
+    }
+    // Sort in natural top-to-bottom, left-to-right reading order
+    rawBlocks.sort { a, b in
+        if abs(a.topY - b.topY) > 0.015 {
+            return a.topY < b.topY
+        }
+        return a.minX < b.minX
+    }
+    var lines: [String] = []
+    var blocks: [[String: Any]] = []
+    for item in rawBlocks {
+        lines.append(item.text)
+        blocks.append([
+            "text": item.text,
+            "confidence": item.conf,
+            "bbox": item.bbox
+        ])
     }
     let payload: [String: Any] = [
         "text": lines.joined(separator: "\n"),

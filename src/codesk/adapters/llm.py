@@ -222,43 +222,23 @@ class LLMGateway:
             "next_step": f"切回 {app_hint}（{node_label[:36]}）继续处理 {concept_str}。",
         }
 
-    def answer_stuck_chat(self, chat_context: dict[str, Any]) -> str:
+    def answer_stuck_chat(self, chat_context: dict[str, Any], *, prompt: tuple[str, str] | None = None) -> str:
         """Respond to a zero-context stuck-chat message grounded in OBS/INF/CONF."""
-        system_prompt = load_prompt("stuck_chat")
-        raw = self.complete(
-            system_prompt,
-            json.dumps(chat_context, ensure_ascii=False),
-        )
+        raw = self.complete(*(prompt or (load_prompt("stuck_chat"), json.dumps(chat_context, ensure_ascii=False))))
         if raw:
             return sanitize_no_focus_inference(raw.strip())
 
-        user_msg = str(chat_context.get("user_message", "")).strip()
-        obs = list(chat_context.get("obs_facts", []))
-        infs = list(chat_context.get("inf_drafts", []))
-        nodes = list(chat_context.get("top_nodes", []))
-        unknowns = list(chat_context.get("unknown_spans", []))
-
-        lines: list[str] = []
-        if obs:
-            lines.append(f"[OBS 屏幕可见上下文] {obs[0].lstrip('- ')}")
-        elif nodes:
-            lines.append(f"[OBS 当前高频工作区] {nodes[0]}")
-        else:
-            lines.append("[UNKNOWN] 当前会话尚未采集到足够屏幕画面，我将先基于你的提问给出排查建议。")
-
-        if infs:
-            lines.append(f"[INF 结合近期胶囊草稿] {infs[0].lstrip('- ')}")
-
-        if unknowns:
-            lines.append(f"[UNKNOWN 说明] 检测到静态区间：{unknowns[0].lstrip('- ')}，该段内容不做臆测。")
-
-        lines.append(
-            f"[建议下一步] 针对「{user_msg[:60]}」："
-            "1) 先核对当前屏幕可见报错或关键公式的输入边界；"
-            "2) 对比前一个跨应用参考窗口的定义；"
-            "3) 验证后点击对应胶囊的「确认停点」沉淀进今日知识库。"
-        )
-        return sanitize_no_focus_inference("\n".join(lines))
+        screen = chat_context.get("current_screen", {})
+        visible = str(screen.get("text") or "").strip()
+        window = screen.get("window") or screen.get("app")
+        if visible:
+            return sanitize_no_focus_inference(f"我看到你在「{window or '当前窗口'}」。屏幕上有：{visible[:300]}。")
+        if window:
+            return f"当前窗口是「{window}」，我还没读到可用的文字。"
+        observations = chat_context.get("obs_facts", [])
+        if observations:
+            return sanitize_no_focus_inference(observations[0].lstrip("- "))
+        return "刚才没有采集到可用的屏幕内容。可以先打开你想一起看的页面。"
 
     def _call_openai_compatible(self, system_prompt: str, user_prompt: str) -> str | None:
         url = self.config.base_url.rstrip("/") + "/chat/completions"
@@ -269,6 +249,7 @@ class LLMGateway:
         body = {
             "model": self.config.model,
             "temperature": self.config.temperature,
+            "max_tokens": 768,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

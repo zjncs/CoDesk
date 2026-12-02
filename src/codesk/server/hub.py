@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import platform
+import os
 import shutil
 import subprocess
 import tempfile
@@ -31,6 +32,8 @@ from codesk.core.prompt_composer import PromptComposer
 from codesk.core.slot_memory import SlotMemoryRouter
 from codesk.core.strategies.companion_cue import PetState
 from codesk.core.workspace_graph import FrameEvent
+from codesk.core.task_tracking import TaskTracker, executed_evidence
+from codesk.core.semantic_diff import SemanticDiffBuilder
 from codesk.sensing.ax_tree import AXWindowSnapshot
 from codesk.sensing.screen_capture import CapturedFrame, ScreenCaptureService
 
@@ -225,7 +228,7 @@ class CoDeskHub:
         self.context_assembler = ContextAssembler()
         self.prompt_composer = PromptComposer()
         self.store = store or CoDeskStore(db_path)
-        self.llm_gateway = llm_gateway or LLMGateway(llm_config)
+        self.llm_gateway = llm_gateway or (LLMGateway(llm_config) if llm_config else self._configured_chat())
         self.privacy_gate = privacy_gate or PrivacyGate()
         self.daily_kb = daily_kb or DailyKnowledgeBase(store=self.store)
         self.memory_vault = MarkdownMemoryVault(default_mem_dir)
@@ -240,10 +243,10 @@ class CoDeskHub:
             privacy_gate=self.privacy_gate,
             daily_kb=self.daily_kb,
             vision_analyzer=self.model_router.analyze_vision_image,
-            vision_available_fn=lambda: self.model_router._gateway_for(
-                self.settings_manager.settings.vision
-            ).is_online,
-            async_vlm=not offline_capture,
+            vision_available_fn=lambda: self.settings_manager.settings.allow_cloud
+            and self.model_router._gateway_for(self.settings_manager.settings.vision).is_online,
+            semantic_diff=SemanticDiffBuilder(llm_gateway=LLMGateway(LLMConfig(provider="offline"))),
+            async_vlm=True,
         )
 
         self.broadcaster = _Broadcaster()
@@ -258,6 +261,8 @@ class CoDeskHub:
         self._goal_title: str = self._load_latest_goal_title()
         self._chat_history: list[dict[str, Any]] = []
         self._last_result: HarnessResult | None = None
+        self._task_tracker = TaskTracker()
+        self._target_minutes = 60
 
     # -- Normalization helpers --
 
@@ -271,6 +276,16 @@ class CoDeskHub:
         val = (strategy or "auto").strip().lower()
         return val if val in {"study_notes", "work_stoppoint", "auto"} else "auto"
 
+    def _configured_chat(self) -> LLMGateway:
+        settings = self.settings_manager.settings
+        if not settings.allow_cloud:
+            return LLMGateway(LLMConfig(provider="offline"))
+        tier = settings.chat
+        return LLMGateway(LLMConfig(
+            provider=tier.provider, base_url=tier.base_url, model=tier.model,
+            api_key=tier.resolved_api_key(), timeout_sec=tier.timeout_sec,
+        ))
+
     def _load_latest_goal_title(self) -> str:
         today_goals = self.daily_kb.list_goals(date_str=date.today().isoformat())
         if today_goals:
@@ -279,7 +294,8 @@ class CoDeskHub:
         return all_goals[-1].title if all_goals else ""
 
     def _on_trace_span(self, span: TraceSpan) -> None:
-        self.broadcaster.publish("trace", span.to_dict())
+        if os.environ.get("CODESK_DEBUG") == "1":
+            self.broadcaster.publish("trace", span.to_dict())
 
     # -- Session Lifecycle (Dual-Clock) --
 
@@ -295,6 +311,8 @@ class CoDeskHub:
         """Start a new time-bounded companion session with dual-clock tracking."""
         with self._lock:
             now = self._time_fn()
+            if self._clock.status in {"active", "paused"}:
+                return self.get_state()
             if capture_mode is not None:
                 self._capture_mode = self._normalize_capture_mode(capture_mode)
             if strategy is not None:
@@ -302,11 +320,16 @@ class CoDeskHub:
             if goal and goal.strip():
                 clean_goal = goal.strip()
                 today_goals = self.daily_kb.list_goals(date_str=date.today().isoformat())
-                if not any(g.title == clean_goal for g in today_goals):
-                    self.set_daily_goal(clean_goal, target_minutes=target_minutes)
-                else:
-                    self._goal_title = clean_goal
+                previous = next((g for g in reversed(today_goals) if g.title == clean_goal), None)
+                self.daily_kb.set_goal(
+                    clean_goal, target_minutes=target_minutes, goal_id=previous.goal_id if previous else None,
+                )
+                self._goal_title = clean_goal
 
+            self._task_tracker = TaskTracker()
+            self._chat_history.clear()
+            self._target_minutes = target_minutes
+            self._last_result = None
             self._session_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
             self._clock.start(now=now)
             self.harness.frame_diff.reset()
@@ -488,7 +511,7 @@ class CoDeskHub:
         self._stop_live_capture_thread()
         with self._lock:
             now = self._time_fn()
-            if self._session_id is None:
+            if self._session_id is None or self._clock.status == "ended":
                 return {"state": self.get_state(), "capsules": [], "session_id": None}
 
             sid = self._session_id
@@ -503,9 +526,12 @@ class CoDeskHub:
 
             # Update daily goal progress with active minutes.
             if active_sec > 0:
-                self.daily_kb.record_progress(active_sec / 60.0)
+                day = datetime.fromtimestamp(self._clock.started_at or now).date().isoformat()
+                goal = next((g for g in reversed(self.daily_kb.list_goals(day)) if g.title == self._goal_title), None)
+                if goal:
+                    self.daily_kb.record_progress(active_sec / 60.0, goal_id=goal.goal_id)
             try:
-                self.curator.curate(capsules=result.capsules, goal_title=self._goal_title)
+                self.curator.curate(capsules=[], goal_title=self._goal_title)
             except Exception:
                 pass
 
@@ -571,9 +597,13 @@ class CoDeskHub:
         injected_ocr: str | None = None,
         injected_ax: AXWindowSnapshot | None = None,
         auto_start: bool = True,
+        idle_seconds: float = 0,
+        expected_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Ingest a live or simulated frame into the active session."""
         with self._lock:
+            if expected_session_id and self._session_id != expected_session_id:
+                return {"skipped": True, "reason": "session_changed"}
             if self._session_id is None or self._clock.status == "ended":
                 if not auto_start:
                     raise RuntimeError("No active CoDesk session; call start_session() first.")
@@ -626,10 +656,18 @@ class CoDeskHub:
                 goal_title=self._goal_title,
             )
             self._pet_state = pet_state
+            safe_events, _ = self.privacy_gate.filter_events(sid, [event])
+            cue = self._task_tracker.observe(
+                event, self._goal_title, self._target_minutes, idle_seconds=idle_seconds
+            ) if safe_events else ""
+            task_state = dict(self._task_tracker.state)
 
+        self.broadcaster.publish("task", task_state)
+        if cue:
+            self.broadcaster.publish("task_cue", {"text": cue})
         self.broadcaster.publish(
             "pet_state",
-            {"pet_state": pet_state.value, "cue": self._cue_text},
+            {"pet_state": pet_state.value},
         )
         return {
             "session_id": sid,
@@ -649,10 +687,16 @@ class CoDeskHub:
     ) -> DailyGoal:
         """Set or update today's goal contract and broadcast updated state."""
         with self._lock:
+            if self._session_id and self._clock.status in {"active", "paused"} and title.strip() != self._goal_title:
+                self.end_session()
             goal = self.daily_kb.set_goal(
                 title, target_minutes=target_minutes, date_str=date_str
             )
             self._goal_title = goal.title
+            if self._session_id and self._clock.status in {"active", "paused"}:
+                self.store.set_session_goal(self._session_id, goal.title)
+            self._target_minutes = target_minutes
+            self._task_tracker = TaskTracker()
             snapshot = self.get_state()
         self.broadcaster.publish("state", snapshot)
         return goal
@@ -660,20 +704,13 @@ class CoDeskHub:
     def _purge_capsule_memory(self, capsule_ids: list[str]) -> None:
         """Purge deleted/redacted capsules from topics, stop-point slots, and regenerate daily report."""
         for cid in capsule_ids:
-            try:
-                self.memory_vault.remove_capsule_from_topics(cid)
-            except Exception:
-                pass
-            try:
-                self.slot_router.remove_capsule(cid)
-            except Exception:
-                pass
+            self.memory_vault.remove_capsule_from_topics(cid)
+            self.memory_vault.remove_skill(cid)
+            self.slot_router.remove_capsule(cid)
         if capsule_ids:
-            try:
-                report = self.daily_kb.generate_daily_report()
-                self.memory_vault.write_daily_report(report)
-            except Exception:
-                pass
+            self.daily_kb.forget_capsule_preferences(capsule_ids)
+            self.memory_vault.write_rules(self.daily_kb.list_preference_rules())
+            self.memory_vault.rebuild_reports(self.daily_kb)
 
     def confirm_capsule(
         self,
@@ -705,13 +742,18 @@ class CoDeskHub:
                 self._pet_state = PetState.CELEBRATE
                 self._cue_text = "沉淀已确认 · 已写入今日个人知识库"
                 try:
-                    self.curator.curate(capsules=[cap], goal_title=self._goal_title)
+                    session = self.store.get_session(cap.session_id)
+                    self.curator.curate(capsules=[cap], goal_title=session["goal_title"] if session else "")
+                    trajectory = self._task_tracker.trajectory
+                    if cap.session_id == self._session_id and trajectory and trajectory["outcome"] == "check_passed" and executed_evidence(cap, trajectory):
+                        self.memory_vault.write_skill(cap, trajectory)
                 except Exception:
                     pass
             elif norm_action == "delete":
                 self._pet_state = PetState.COMPANION_QUIET
                 self._cue_text = "已删去该条卡片并同步清理记忆"
                 self._purge_capsule_memory([cap.capsule_id])
+                self.store.checkpoint_privacy()
             cap_dict = serialize_capsule_for_api(cap)
             snapshot = self.get_state()
 
@@ -735,7 +777,10 @@ class CoDeskHub:
     ) -> RedactionReceipt:
         """Hard-delete a privacy segment and optionally register keyword redaction rules."""
         with self._lock:
-            sid = session_id or self._session_id or "global"
+            previous = self.store.list_sessions(limit=1) if not (session_id or self._session_id) else []
+            sid = session_id or self._session_id or (previous[0]["session_id"] if previous else "")
+            if not sid:
+                raise ValueError("没有可删除的会话记录。")
             for kw in keywords or []:
                 clean_kw = kw.strip()
                 if clean_kw:
@@ -750,11 +795,14 @@ class CoDeskHub:
 
             cur_active = self._clock.active_sec(now=self._time_fn())
             events = self.harness.get_session_events(sid)
-            max_ev_sec = max((e.active_sec for e in events), default=cur_active)
-            ref_end = max(cur_active, max_ev_sec)
+            stored = self.store.get_session(sid)
+            max_ev_sec = max((e.active_sec for e in events), default=0.0)
+            ref_end = max(cur_active if sid == self._session_id else 0.0, max_ev_sec, stored["active_sec"] if stored else 0.0)
 
             if start_sec is not None and end_sec is not None:
                 s_sec, e_sec = float(start_sec), float(end_sec)
+                if not (0 <= s_sec <= e_sec):
+                    raise ValueError("删除时间范围无效。")
             elif window_minutes is not None:
                 win_sec = max(0.0, float(window_minutes) * 60.0)
                 s_sec = max(0.0, ref_end - win_sec)
@@ -765,12 +813,17 @@ class CoDeskHub:
 
             before_ids = {c.capsule_id for c in self.store.list_capsules(session_id=sid)}
             receipt = self.harness.redact_session_segment(
-                sid, s_sec, e_sec, reason=reason
+                sid, s_sec, e_sec, reason=reason, invalidate_derived=bool(stored and s_sec <= ref_end and e_sec >= 0)
             )
             after_ids = {c.capsule_id for c in self.store.list_capsules(session_id=sid)}
             purged_ids = sorted(before_ids - after_ids)
             # Clean purged capsules out of Markdown topics, stop-point slots, and daily report
+            self._last_result = None
+            self._chat_history.clear()
+            self.context_assembler = ContextAssembler()
+            self._task_tracker = TaskTracker()
             self._purge_capsule_memory(purged_ids)
+            self.store.checkpoint_privacy()
             snapshot = self.get_state()
 
         self.broadcaster.publish("state", snapshot)
@@ -780,7 +833,16 @@ class CoDeskHub:
         """Zero-context stuck-chat grounded in current session graph & capsules."""
         with self._lock:
             sid = session_id or self._session_id or "daily"
-            res = self.harness.chat(sid, text, goal_title=self._goal_title)
+            rules = self.daily_kb.list_preference_rules()
+            prefix = self.prompt_composer.build_static_prefix(
+                task_prompt_file="stuck_chat.txt", preference_rules=rules, scope_filter=self._goal_title or "global",
+            )
+            chat_turns = list(self._chat_history)
+            memory = self.slot_router.retrieve_for_context(text, project=self._goal_title)
+            res = self.harness.chat(
+                sid, text, goal_title=self._goal_title, context_assembler=self.context_assembler,
+                static_prefix=prefix, chat_turns=chat_turns, memory_context=memory,
+            )
             now = self._time_fn()
             self._chat_history.append(
                 {"role": "user", "text": res["user_message"], "content": res["user_message"], "ts": now}
@@ -804,11 +866,15 @@ class CoDeskHub:
     def get_daily_report(self, *, date_str: str | None = None) -> dict[str, Any]:
         """Generate the daily companion report with both canonical and UI-friendly keys."""
         with self._lock:
-            sessions = self.store.list_sessions(limit=200)
+            report_date = date_str or date.today().isoformat()
+            sessions = [
+                session for session in self.store.list_sessions(limit=200)
+                if datetime.fromtimestamp(session["started_at"]).date().isoformat() == report_date
+            ]
             total_stored_min = sum(float(s.get("active_sec", 0.0)) for s in sessions) / 60.0
             live_min = (
                 self._clock.active_sec(now=self._time_fn()) / 60.0
-                if self._clock.status in {"active", "paused"}
+                if self._clock.status in {"active", "paused"} and report_date == date.today().isoformat()
                 else 0.0
             )
             total_active_min = round(total_stored_min + live_min, 2)
@@ -845,7 +911,7 @@ class CoDeskHub:
 
     # -- Full State Snapshot --
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, include_diagnostics: bool = True, include_capsules: bool = True) -> dict[str, Any]:
         """Return a thread-safe JSON-serializable snapshot of the hub state."""
         with self._lock:
             now = self._time_fn()
@@ -853,8 +919,8 @@ class CoDeskHub:
                 serialize_capsule_for_api(c)
                 for c in self.store.list_capsules()
                 if c.status != "deleted"
-            ]
-            traces = [t.to_dict() for t in self.harness.get_traces(limit=100)]
+            ] if include_capsules else []
+            traces = [t.to_dict() for t in self.harness.get_traces(limit=100)] if include_diagnostics else []
             goals = [g.to_dict() for g in self.daily_kb.list_goals()]
             rules = [r.to_dict() for r in self.daily_kb.list_preference_rules()]
             return {
@@ -873,9 +939,19 @@ class CoDeskHub:
                 "capsules": capsules,
                 "traces": traces,
                 "chat_history": list(self._chat_history),
+                "task": dict(self._task_tracker.state),
+                "target_minutes": self._target_minutes,
                 "preference_rules": rules,
                 "visual_gate": self.harness.visual_gate.stats(),
             }
+
+    def dismiss_task_cue(self) -> None:
+        with self._lock:
+            self._task_tracker.dismiss(self._clock.active_sec(now=self._time_fn()))
+
+    def get_health_snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return {"capture_mode": self._capture_mode, "session_status": self._clock.status, "session_id": self._session_id or ""}
 
     def get_settings(self) -> dict[str, Any]:
         with self._lock:
@@ -885,16 +961,7 @@ class CoDeskHub:
         with self._lock:
             updated = self.settings_manager.update(patch)
             self.model_router.refresh(updated)
-            chat_tier = updated.chat
-            live_gw = LLMGateway(
-                LLMConfig(
-                    provider=chat_tier.provider,
-                    base_url=chat_tier.base_url,
-                    model=chat_tier.model,
-                    api_key=chat_tier.resolved_api_key(),
-                    timeout_sec=chat_tier.timeout_sec,
-                )
-            )
+            live_gw = self._configured_chat()
             self.llm_gateway = live_gw
             self.harness.llm_gateway = live_gw
             self._capture_mode = self._normalize_capture_mode(updated.capture_mode)
@@ -950,6 +1017,15 @@ class CoDeskHub:
                 except Exception:
                     pass
 
+    def get_library(self) -> dict[str, list[str]]:
+        with self._lock:
+            skills = []
+            for path in sorted((self.memory_vault.root / "skills").glob("*/SKILL.md")):
+                capsule = self.store.get_capsule(path.parent.name)
+                if capsule is not None and capsule.status in {"confirmed", "edited"}:
+                    skills.append(capsule.confirmed_stop_point or capsule.title)
+            return {"skills": skills}
+
     def list_memory_files(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -959,11 +1035,15 @@ class CoDeskHub:
 
     def run_curator(self, date_str: str | None = None) -> dict[str, Any]:
         with self._lock:
-            caps = list(self._last_result.capsules) if self._last_result is not None else []
+            caps = [
+                cap for cap in self.store.list_capsules(self._session_id)
+                if self._session_id and cap.status in {"confirmed", "edited"}
+            ]
+            session = self.store.get_session(self._session_id) if self._session_id else None
             summary = self.curator.curate(
                 capsules=caps,
                 date_str=date_str,
-                goal_title=self._goal_title,
+                goal_title=session["goal_title"] if session else "",
             )
             return summary.to_dict()
 
@@ -996,11 +1076,7 @@ class CoDeskHub:
             all_caps = [c for c in self.store.list_capsules() if c.status != "deleted"]
             if target_goal:
                 norm_goal = target_goal.lower()
-                matching_sids = {
-                    s["session_id"]
-                    for s in sessions
-                    if (s.get("goal_title") or "").strip().lower() == norm_goal
-                }
+                matching_sids = self.store.session_ids_for_goal(norm_goal)
                 if self._session_id and (self._goal_title or "").strip().lower() == norm_goal:
                     matching_sids.add(self._session_id)
                 scoped_caps = [c for c in all_caps if c.session_id in matching_sids]

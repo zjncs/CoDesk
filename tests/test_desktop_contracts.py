@@ -241,7 +241,7 @@ def test_privacy_purge_removes_sqlite_daily_and_slot_memory(tmp_path: Path) -> N
     # Confirm the capsule so it gets persisted into SQLite, daily/*.md, topics/*.md, and stop_points/*/main.md + _slots/*.json
     r_conf = client.post(
         f"/api/capsule/{cap_id}/confirm",
-        json={"action": "edit", "confirmed_stop_point": secret_body, "next_step": secret_next},
+        json={"action": "edit", "confirmed_stop_point": secret_body, "next_step": secret_next, "preference_note": secret_body},
     )
     assert r_conf.status_code == 200
 
@@ -252,6 +252,8 @@ def test_privacy_purge_removes_sqlite_daily_and_slot_memory(tmp_path: Path) -> N
     # Now redact [0, 30] -> must hard-delete capsule from SQLite + purge daily, topics, and stop_points slot files
     r_red = client.post("/api/privacy/redact", json={"session_id": sid, "start_sec": 0.0, "end_sec": 30.0})
     assert r_red.status_code == 200
+
+    assert client.post("/api/curate").is_success
 
     # 1. Verify SQLite has ZERO rows for cap_id and zero mentions of secret_body in capsules/traces
     conn = sqlite3.connect(str(db_path))
@@ -271,6 +273,12 @@ def test_privacy_purge_removes_sqlite_daily_and_slot_memory(tmp_path: Path) -> N
             assert secret_body not in content, f"Leaked secret_body in {p}"
             assert secret_next not in content, f"Leaked secret_next in {p}"
             assert f"<!-- capsule:{cap_id} -->" not in content, f"Leaked capsule marker in {p}"
+
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            raw = path.read_bytes().lower()
+            assert secret_body.lower().encode() not in raw, path
+            assert secret_next.lower().encode() not in raw, path
 
     hub.store.close()
 
