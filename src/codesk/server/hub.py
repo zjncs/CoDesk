@@ -18,13 +18,17 @@ import uuid
 from codesk.adapters.llm import LLMConfig, LLMGateway
 from codesk.adapters.model_router import ModelRouter
 from codesk.adapters.store import CoDeskStore
+from codesk.adapters.usage_ledger import UsageLedger
 from codesk.config.settings import SettingsManager
+from codesk.core.context_manager import ContextAssembler
 from codesk.core.curator import MemoryCurator
 from codesk.core.daily_kb import DailyGoal, DailyKnowledgeBase, DailyReport
 from codesk.core.grounding import ThreeTierCapsule
 from codesk.core.harness import AgentHarness, HarnessResult, TraceSpan
 from codesk.core.markdown_memory import MarkdownMemoryVault
 from codesk.core.privacy import PrivacyGate, RedactionReceipt, RedactionRule
+from codesk.core.prompt_composer import PromptComposer
+from codesk.core.slot_memory import SlotMemoryRouter
 from codesk.core.strategies.companion_cue import PetState
 from codesk.core.workspace_graph import FrameEvent
 from codesk.sensing.ax_tree import AXWindowSnapshot
@@ -207,7 +211,6 @@ class CoDeskHub:
         self._capture_thread: threading.Thread | None = None
 
         self.settings_manager = SettingsManager(path=settings_path)
-        self.model_router = ModelRouter(self.settings_manager.settings)
         default_mem_dir = (
             Path(memory_dir)
             if memory_dir is not None
@@ -217,12 +220,17 @@ class CoDeskHub:
                 else Path(__file__).resolve().parents[3] / "output" / "memory"
             )
         )
+        self.usage_ledger = UsageLedger(default_mem_dir.parent / "usage.jsonl")
+        self.model_router = ModelRouter(self.settings_manager.settings, ledger=self.usage_ledger)
+        self.context_assembler = ContextAssembler()
+        self.prompt_composer = PromptComposer()
         self.store = store or CoDeskStore(db_path)
         self.llm_gateway = llm_gateway or LLMGateway(llm_config)
         self.privacy_gate = privacy_gate or PrivacyGate()
         self.daily_kb = daily_kb or DailyKnowledgeBase(store=self.store)
         self.memory_vault = MarkdownMemoryVault(default_mem_dir)
-        self.curator = MemoryCurator(self.memory_vault, self.daily_kb)
+        self.slot_router = SlotMemoryRouter(default_mem_dir)
+        self.curator = MemoryCurator(self.memory_vault, self.daily_kb, slot_router=self.slot_router)
         self.capture_service = capture_service or ScreenCaptureService(
             offline_mode=offline_capture
         )
@@ -879,3 +887,17 @@ class CoDeskHub:
                 goal_title=self._goal_title,
             )
             return summary.to_dict()
+
+    def get_usage_summary(self, date_str: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            summary = self.usage_ledger.daily_summary(date_str=date_str)
+            summary["prefix_cache_hit_rate"] = self.context_assembler.prefix_state.hit_rate
+            return summary
+
+    def list_memory_slots(self) -> dict[str, Any]:
+        with self._lock:
+            return {"slots": self.slot_router.list_all_slots()}
+
+    def audit_memory_lifecycle(self) -> dict[str, int]:
+        with self._lock:
+            return self.slot_router.audit_lifecycle()

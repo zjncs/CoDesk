@@ -267,6 +267,18 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
     async def api_curate() -> dict[str, Any]:
         return active_hub.run_curator()
 
+    @app.get("/api/usage")
+    async def api_usage(date_str: str | None = Query(default=None)) -> dict[str, Any]:
+        return active_hub.get_usage_summary(date_str=date_str)
+
+    @app.get("/api/memory/slots")
+    async def api_memory_slots() -> dict[str, Any]:
+        return active_hub.list_memory_slots()
+
+    @app.post("/api/memory/audit")
+    async def api_memory_audit() -> dict[str, int]:
+        return active_hub.audit_memory_lifecycle()
+
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
         await websocket.accept()
