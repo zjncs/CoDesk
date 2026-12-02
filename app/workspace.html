@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CoDesk</title>
+  <link rel="stylesheet" href="workspace.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimal Left Sidebar -->
+    <aside class="sidebar">
+      <div class="drag-spacer"></div>
+      <div class="brand">
+        <span class="brand-name">CoDesk</span>
+        <span id="liveBadge" class="live-badge"><span class="dot"></span><span id="liveText">待机</span></span>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-view="companion">
+          <span class="nav-icon">💬</span><span>陪伴与对话</span>
+        </button>
+        <button class="nav-item" data-view="knowledge">
+          <span class="nav-icon">📚</span><span>知识库与回顾</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙️</span><span>设置与隐私</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="timer-row">
+          <span class="timer-lbl">本轮时长</span>
+          <span id="timerLabel" class="timer-val">00:00</span>
+        </div>
+        <button id="sessionBtn" class="btn primary full">开始陪伴</button>
+        <button id="pauseBtn" class="btn subtle full hidden">暂停看屏</button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="main-area">
+      <!-- View 1: Conversation & Proactive Companion -->
+      <section id="view-companion" class="view active">
+        <div class="top-bar">
+          <form id="goalForm" class="goal-form">
+            <span class="goal-prefix">当前目标</span>
+            <input id="goalInput" type="text" placeholder="写下这轮想推进的事，回车生效（例如：完成组会汇报、排查登录接口报错）" />
+          </form>
+        </div>
+
+        <div id="permAlert" class="perm-alert hidden">
+          <span>需要 macOS 录屏权限才能看懂当前画面</span>
+          <button id="openPermBtn" class="btn small">打开系统设置</button>
+        </div>
+
+        <div id="streamScroll" class="stream-scroll">
+          <div class="stream-inner">
+            <!-- Proactive Greeting / Resumption -->
+            <div id="proactiveCard" class="proactive-card hidden">
+              <div class="proactive-head">
+                <span class="proactive-tag">上次工作续接</span>
+                <button id="dismissResumption" class="icon-btn" title="收起">✕</button>
+              </div>
+              <div id="proactiveBody" class="proactive-body"></div>
+            </div>
+
+            <!-- Unified Conversation & Proactive Stop-point Feed -->
+            <div id="chatStream" class="chat-stream"></div>
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="quick-prompts" id="quickPrompts">
+            <button class="chip" data-prompt="我刚才做到哪一步了？帮我接一下上下文">刚才做到哪了？</button>
+            <button class="chip" data-prompt="看看我现在屏幕上这个画面，有没有什么卡点或建议？">看下当前画面</button>
+            <button class="chip" data-prompt="帮我总结一下这一轮做了什么、下一步该做什么">总结本轮进展</button>
+          </div>
+          <form id="chatForm" class="composer">
+            <textarea id="chatInput" rows="1" placeholder="问 CoDesk，会自动结合你刚才的屏幕和知识库上下文…（Enter 发送，Shift+Enter 换行）"></textarea>
+            <button type="submit" id="sendBtn" class="send-btn">发送</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- View 2: Knowledge Base & Review -->
+      <section id="view-knowledge" class="view">
+        <div class="view-header">
+          <div>
+            <h2>知识库与每日回顾</h2>
+            <p class="sub">所有日报、确认过的停点笔记与沉淀出的 Skills 均以本地 Markdown 保存，可随时查看。</p>
+          </div>
+          <button id="curateBtn" class="btn">整理今日记忆</button>
+        </div>
+
+        <div class="kb-layout">
+          <div class="kb-list" id="kbList"></div>
+          <article class="kb-reader" id="kbReader">
+            <div class="empty-hint">从左侧选择一份日报、主题笔记或 Skill 查看内容。</div>
+          </article>
+        </div>
+      </section>
+
+      <!-- View 3: Settings & Privacy -->
+      <section id="view-settings" class="view">
+        <div class="view-header">
+          <div>
+            <h2>设置与隐私</h2>
+            <p class="sub">配置多模态视觉与对话模型，或按时间段彻底清除本地记录与派生记忆。</p>
+          </div>
+        </div>
+
+        <div class="settings-wrap">
+          <div class="setting-card">
+            <h3>模型配置</h3>
+            <form id="settingsForm" class="form-stack">
+              <div class="field">
+                <label>视觉模型（看图）</label>
+                <input id="visionModelInput" type="text" placeholder="qwen3-vl-plus" />
+              </div>
+              <div class="field">
+                <label>对话与记忆模型</label>
+                <input id="chatModelInput" type="text" placeholder="qwen-plus" />
+              </div>
+              <div class="field">
+                <label>API Key（留空沿用已有配置）</label>
+                <input id="apiKeyInput" type="password" placeholder="留空沿用已有配置" />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn primary">保存配置</button>
+                <span id="saveToast" class="toast"></span>
+              </div>
+            </form>
+          </div>
+
+          <div class="setting-card">
+            <h3>隐私擦除</h3>
+            <p class="card-desc">一键彻底删除最近一段时间的本地画面记录、SQLite 停点、日报与知识库派生内容，不留残留。</p>
+            <div class="redact-row">
+              <span>删除最近</span>
+              <input id="redactMinutes" type="number" min="1" max="120" value="5" />
+              <span>分钟的记录</span>
+              <button id="redactBtn" class="btn danger">彻底删除</button>
+              <span id="redactToast" class="toast"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="workspace.js"></script>
+</body>
+</html>

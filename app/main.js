@@ -221,16 +221,14 @@ function positionPanelNearPet() {
 
 function createPanelWindow() {
   panelWin = new BrowserWindow({
-    width: 390,
-    height: 540,
+    width: 960,
+    height: 680,
+    minWidth: 720,
+    minHeight: 520,
     show: false,
-    transparent: true,
-    backgroundColor: "#00000000",
-    frame: false,
-    hasShadow: true,
-    resizable: false,
-    alwaysOnTop: true,
-    skipTaskbar: true,
+    backgroundColor: "#ffffff",
+    titleBarStyle: "hiddenInset",
+    trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -238,12 +236,14 @@ function createPanelWindow() {
     },
   });
 
-  panelWin.setAlwaysOnTop(true, "floating");
-  panelWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  panelWin.loadFile(path.join(__dirname, "panel.html"));
+  panelWin.loadFile(path.join(__dirname, "workspace.html"));
 
-  panelWin.on("blur", () => {
-    // Keep open while typing or interacting; user closes via Esc, pet click, or close button
+  panelWin.on("close", (e) => {
+    if (!app.isQuitting) {
+      e.preventDefault();
+      panelVisible = false;
+      panelWin.hide();
+    }
   });
 
   panelWin.on("closed", () => {
@@ -256,7 +256,6 @@ function togglePanel(forceState) {
   const next = typeof forceState === "boolean" ? forceState : !panelVisible;
   panelVisible = next;
   if (next) {
-    positionPanelNearPet();
     panelWin.show();
     panelWin.webContents.send("codesk:panel-open");
     panelWin.focus();
@@ -500,6 +499,10 @@ if (primaryInstance) app.whenReady().then(async () => {
   globalShortcut.register("CommandOrControl+Shift+Space", () => {
     togglePanel();
   });
+});
+
+app.on("before-quit", () => {
+  app.isQuitting = true;
 });
 
 app.on("will-quit", () => {

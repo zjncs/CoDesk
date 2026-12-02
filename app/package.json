@@ -25,6 +25,9 @@
       "panel.html",
       "panel.js",
       "panel.css",
+      "workspace.html",
+      "workspace.js",
+      "workspace.css",
       "package.json"
     ],
     "extraResources": [
