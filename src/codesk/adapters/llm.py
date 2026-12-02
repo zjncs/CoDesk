@@ -114,24 +114,44 @@ class LLMGateway:
         window_title: str = "",
         ocr_snippet: str = "",
         goal_title: str = "",
+        clock_str: str = "",
+        active_sec: float | None = None,
+        elapsed_since_prev_sec: float | None = None,
+        prev_visual_summary: str = "",
     ) -> str | None:
-        """Analyze a compressed desktop keyframe with a multimodal VLM (OpenAI-compatible or Ollama)."""
+        """Analyze a compressed desktop keyframe with timestamp + previous-state comparison."""
         if not self.is_online or not image_bytes:
             return None
         b64 = self._compress_image_b64(image_bytes)
         if not b64:
             return None
         system_prompt = (
-            "你是 CoDesk 实时桌面陪伴多模态视觉引擎。直接根据截图画面用简洁、自然的中文总结：\n"
+            "你是 CoDesk 实时桌面陪伴多模态视觉引擎。请结合时间戳、上一次看到的画面状态和当前截图，用简洁自然的中文总结：\n"
             "1) 用户当前在这个窗口里具体在做什么；\n"
-            "2) 关键内容、报错信息或当前完成进展（已通过/卡在报错/进行中）；\n"
-            "3) 对照用户目标是否仍在主线上。\n"
-            "直接输出 1-2 句高信息密度的自然中文，不超过 120 字，不要照抄菜单栏和按钮文字。"
+            "2) 相比上一次看图发生了什么变化（翻页/新内容/报错修复/无变化）；\n"
+            "3) 对照用户目标是否仍在主线上、工作是否已完成或卡住。\n"
+            "直接输出 1-2 句高信息密度的自然中文，不超过 130 字，不要照抄菜单栏和按钮文字。"
+        )
+        time_parts: list[str] = []
+        if clock_str:
+            time_parts.append(f"当前时间: {clock_str}")
+        if active_sec is not None:
+            mins, secs = divmod(max(0, int(active_sec)), 60)
+            time_parts.append(f"本轮已进行: {mins:02d}:{secs:02d}")
+        if elapsed_since_prev_sec is not None and elapsed_since_prev_sec >= 0:
+            time_parts.append(f"距上次看图: {int(elapsed_since_prev_sec)}秒")
+        time_line = " | ".join(time_parts) if time_parts else "实时抓帧"
+        prev_line = (
+            f"上一次看图状态: {prev_visual_summary[:180]}\n"
+            if prev_visual_summary.strip()
+            else "上一次看图状态: （本轮首次看图）\n"
         )
         user_text = (
+            f"{time_line}\n"
             f"当前应用: {app_name or 'Desktop'} | 窗口: {window_title or '未知'}\n"
             f"用户当前目标: {goal_title or '自由桌面陪伴'}\n"
-            "请直接看图并给出清晰可读的工作状态与停点摘要："
+            f"{prev_line}"
+            "请直接看图并给出清晰可读的当前状态、相对上次的增量变化与停点摘要："
         )
         try:
             if self.config.provider == "ollama":

@@ -94,6 +94,10 @@ class ModelRouter:
         window_title: str = "",
         ocr_snippet: str = "",
         goal_title: str = "",
+        clock_str: str = "",
+        active_sec: float | None = None,
+        elapsed_since_prev_sec: float | None = None,
+        prev_visual_summary: str = "",
     ) -> str | None:
         """Run L2 multimodal VLM analysis via the configured Vision tier and record usage."""
         tier = self._settings.vision
@@ -107,6 +111,10 @@ class ModelRouter:
             window_title=window_title,
             ocr_snippet=ocr_snippet,
             goal_title=goal_title,
+            clock_str=clock_str,
+            active_sec=active_sec,
+            elapsed_since_prev_sec=elapsed_since_prev_sec,
+            prev_visual_summary=prev_visual_summary,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if self.ledger is not None:

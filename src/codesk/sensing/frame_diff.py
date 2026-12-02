@@ -58,12 +58,14 @@ class FrameDiffDetector:
         self.patch_delta_threshold = float(patch_delta_threshold)
 
         self._prev_gray: np.ndarray | None = None
+        self._ref_keyframe_gray: np.ndarray | None = None
         self._last_change_sec: float | None = None
         self._last_size: tuple[int, int] = (0, 0)
 
     def reset(self) -> None:
         """Reset internal reference state between sessions."""
         self._prev_gray = None
+        self._ref_keyframe_gray = None
         self._last_change_sec = None
         self._last_size = (0, 0)
 
@@ -81,6 +83,7 @@ class FrameDiffDetector:
 
         if self._prev_gray is None:
             self._prev_gray = arr
+            self._ref_keyframe_gray = arr
             self._last_change_sec = frame.active_sec
             self._last_size = orig_size
             w, h = orig_size
@@ -92,14 +95,31 @@ class FrameDiffDetector:
                 static_duration_sec=0.0,
             )
 
-        delta = np.abs(arr - self._prev_gray)
+        delta_prev = np.abs(arr - self._prev_gray)
+        delta_ref = np.abs(arr - self._ref_keyframe_gray) if self._ref_keyframe_gray is not None else delta_prev
+        delta = np.maximum(delta_prev, delta_ref)
         mean_diff = float(np.mean(delta))
         changed_mask = delta >= self.patch_delta_threshold
         changed_ratio = float(np.mean(changed_mask))
-        diff_score = min(1.0, max(mean_diff, changed_ratio * 0.85))
+
+        # 4x4 local grid peak diff catches white-background PPT flips & terminal updates
+        h_g, w_g = changed_mask.shape
+        tile_h, tile_w = max(1, h_g // 4), max(1, w_g // 4)
+        max_tile_ratio = 0.0
+        for r in range(4):
+            for c in range(4):
+                tile = changed_mask[r * tile_h : (r + 1) * tile_h, c * tile_w : (c + 1) * tile_w]
+                if tile.size:
+                    tr = float(np.mean(tile))
+                    if tr > max_tile_ratio:
+                        max_tile_ratio = tr
+
+        diff_score = min(1.0, max(mean_diff, changed_ratio * 0.85, max_tile_ratio * 0.35))
 
         bbox = self._compute_changed_bbox(changed_mask, orig_size)
         is_keyframe = diff_score >= self.keyframe_threshold
+        if is_keyframe:
+            self._ref_keyframe_gray = arr
 
         if diff_score > self.static_diff_threshold:
             self._last_change_sec = frame.active_sec

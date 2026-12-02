@@ -147,3 +147,49 @@ def test_harness_l2_vlm_enriches_event_and_state_exposes_visual_gate(tmp_path: P
     st = client.get("/api/state").json()
     assert st["visual_gate"]["l2_vlm_calls"] == 1
     assert st["visual_gate"]["l0_skipped"] == 1
+
+
+def test_grid_peak_diff_catches_white_ppt_slide_flip_and_passes_timestamp_and_prev_state() -> None:
+    from codesk.sensing.frame_diff import FrameDiffDetector
+
+    # 1. White-background PPT slide where only one local block changes (~3% of full screen)
+    def _slide(box_color: tuple[int, int, int]) -> bytes:
+        img = Image.new("RGB", (320, 180), (255, 255, 255))
+        ImageDraw.Draw(img).rectangle([(20, 20), (85, 55)], fill=box_color)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    det = FrameDiffDetector()
+    f1 = CapturedFrame(timestamp_ms=1000_000, active_sec=0.0, image_bytes=_slide((255, 255, 255)), width=320, height=180)
+    f2 = CapturedFrame(timestamp_ms=1005_000, active_sec=5.0, image_bytes=_slide((20, 20, 20)), width=320, height=180)
+    det.analyze(f1)
+    r2 = det.analyze(f2)
+    assert r2.is_keyframe is True
+    assert r2.diff_score >= 0.08
+
+    # 2. Verify Harness passes clock_str, active_sec, elapsed_since_prev_sec, and prev_visual_summary
+    seen_calls: list[dict] = []
+
+    def tracking_vlm(image_bytes: bytes, **kwargs) -> str:
+        seen_calls.append(kwargs)
+        return f"第{len(seen_calls)}次看图：{kwargs.get('window_title')}"
+
+    harness = AgentHarness(
+        vision_analyzer=tracking_vlm,
+        vision_available_fn=lambda: True,
+        visual_gate=TieredVisualGate(cooldown_sec=5.0),
+        async_vlm=False,
+    )
+    harness.ingest_frame("s_ts", f1, app_hint="Keynote", window_title="Slide 1")
+    harness.ingest_frame(
+        "s_ts",
+        CapturedFrame(timestamp_ms=1012_000, active_sec=12.0, image_bytes=_slide((20, 20, 20)), width=320, height=180),
+        app_hint="Keynote",
+        window_title="Slide 2",
+    )
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["prev_visual_summary"] == ""
+    assert seen_calls[0]["clock_str"]
+    assert seen_calls[1]["prev_visual_summary"] == "第1次看图：Slide 1"
+    assert seen_calls[1]["elapsed_since_prev_sec"] == 12.0

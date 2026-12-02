@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import inspect
 import threading
 import json
 import time
@@ -165,6 +166,8 @@ class AgentHarness:
         self._vision_lock = threading.Lock()
         self._vision_busy = False
         self._vision_epoch = 0
+        self._last_vlm_summary: dict[str, str] = {}
+        self._last_vlm_active_sec: dict[str, float] = {}
 
         self.companion_cue = CompanionCueStrategy()
         if strategy_registry is not None:
@@ -294,20 +297,35 @@ class AgentHarness:
             img_copy = bytes(frame.image_bytes)
             ocr_copy = ocr_res.text
             analyzer = self.vision_analyzer
+            clock_str = datetime.fromtimestamp(frame.timestamp_ms / 1000.0).strftime("%H:%M:%S")
             with self._vision_lock:
                 epoch = self._vision_epoch
                 self._vision_busy = True
+                prev_summary = self._last_vlm_summary.get(session_id, "")
+                prev_sec = self._last_vlm_active_sec.get(session_id)
+                elapsed_prev = (frame.active_sec - prev_sec) if prev_sec is not None else None
 
             def _run_l2_vlm() -> None:
                 vt0 = time.perf_counter()
                 try:
-                    summary = analyzer(
-                        img_copy,
-                        app_name=resolved_app,
-                        window_title=resolved_title,
-                        ocr_snippet=ocr_copy,
-                        goal_title=goal_title,
-                    )
+                    call_kwargs: dict[str, Any] = {
+                        "app_name": resolved_app,
+                        "window_title": resolved_title,
+                        "ocr_snippet": ocr_copy,
+                        "goal_title": goal_title,
+                    }
+                    sig = inspect.signature(analyzer)
+                    params = sig.parameters
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    if has_var_kw or "clock_str" in params:
+                        call_kwargs["clock_str"] = clock_str
+                    if has_var_kw or "active_sec" in params:
+                        call_kwargs["active_sec"] = frame.active_sec
+                    if has_var_kw or "elapsed_since_prev_sec" in params:
+                        call_kwargs["elapsed_since_prev_sec"] = elapsed_prev
+                    if has_var_kw or "prev_visual_summary" in params:
+                        call_kwargs["prev_visual_summary"] = prev_summary
+                    summary = analyzer(img_copy, **call_kwargs)
                 except Exception:
                     summary = None
                 v_ms = (time.perf_counter() - vt0) * 1000.0
@@ -318,6 +336,8 @@ class AgentHarness:
                     if summary:
                         summary = self.privacy_gate.redact_text(summary)
                         event.visual_summary = summary[:700]
+                        self._last_vlm_summary[session_id] = event.visual_summary
+                        self._last_vlm_active_sec[session_id] = frame.active_sec
                     self._emit_trace(
                         session_id=session_id,
                         kind="SENSING",

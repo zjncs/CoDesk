@@ -42,7 +42,7 @@ class TieredVisualGate:
         vlm_force_diff_threshold: float = 0.35,
         ocr_sparse_diff_threshold: float = 0.08,
         min_ocr_chars: int = 28,
-        cooldown_sec: float = 10.0,
+        cooldown_sec: float = 6.0,
     ) -> None:
         self.l1_diff_threshold = float(l1_diff_threshold)
         self.vlm_diff_threshold = float(vlm_diff_threshold)
