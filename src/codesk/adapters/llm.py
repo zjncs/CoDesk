@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
+import io
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from codesk.core.grounding import sanitize_no_focus_inference
 
@@ -102,6 +105,54 @@ class LLMGateway:
             return self._call_openai_compatible(system_prompt, user_prompt)
         except Exception:
             return None
+
+    def analyze_screen_image(
+        self,
+        image_bytes: bytes,
+        *,
+        app_name: str = "",
+        window_title: str = "",
+        ocr_snippet: str = "",
+        goal_title: str = "",
+    ) -> str | None:
+        """Analyze a compressed desktop keyframe with a multimodal VLM (OpenAI-compatible or Ollama)."""
+        if not self.is_online or not image_bytes:
+            return None
+        b64 = self._compress_image_b64(image_bytes)
+        if not b64:
+            return None
+        system_prompt = (
+            "你是 CoDesk 桌面陪伴视觉观察器。请只描述屏幕画面里客观可见的高价值工作信息"
+            "（图表、公式、代码报错、界面状态、核心对象），不要推测用户的专注或分心状态。"
+            "用简洁中文输出，不超过 120 字。"
+        )
+        user_text = (
+            f"当前应用: {app_name or 'Desktop'} | 窗口: {window_title or '未知'}\n"
+            f"当前目标: {goal_title or '自由桌面陪伴'}\n"
+            f"本地 OCR 片段: {(ocr_snippet or '（文字很少，可能为图表或界面）')[:240]}\n"
+            "请补充 OCR 未看清的关键视觉内容与工作停点线索："
+        )
+        try:
+            if self.config.provider == "ollama":
+                raw = self._call_ollama_vision(system_prompt, user_text, b64)
+            else:
+                raw = self._call_openai_vision(system_prompt, user_text, b64)
+            return sanitize_no_focus_inference(raw.strip()) if raw else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _compress_image_b64(image_bytes: bytes, *, max_dim: int = 1024, quality: int = 72) -> str:
+        """Resize & JPEG-compress screenshot for low-latency VLM TTFT."""
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((max_dim, max_dim))
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=quality)
+                return base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            return ""
 
     def synthesize_capsule(
         self,
@@ -234,6 +285,57 @@ class LLMGateway:
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
+            ],
+        }
+        with httpx.Client(timeout=self.config.timeout_sec) as client:
+            resp = client.post(url, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        return str(data.get("message", {}).get("content", "")).strip() or None
+
+    def _call_openai_vision(self, system_prompt: str, user_text: str, image_b64: str) -> str | None:
+        url = self.config.base_url.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.config.api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "model": self.config.model,
+            "temperature": self.config.temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{image_b64}",
+                                "detail": "low",
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        with httpx.Client(timeout=self.config.timeout_sec) as client:
+            resp = client.post(url, headers=headers, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        return str(choices[0].get("message", {}).get("content", "")).strip() or None
+
+    def _call_ollama_vision(self, system_prompt: str, user_text: str, image_b64: str) -> str | None:
+        url = self.config.base_url.rstrip("/") + "/api/chat"
+        body = {
+            "model": self.config.model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text, "images": [image_b64]},
             ],
         }
         with httpx.Client(timeout=self.config.timeout_sec) as client:

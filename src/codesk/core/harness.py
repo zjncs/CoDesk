@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import threading
 import time
 from typing import Any, Callable
 import uuid
@@ -31,8 +32,9 @@ from codesk.core.workspace_graph import (
 )
 from codesk.sensing.ax_tree import AXWindowSnapshot, MacAXExtractor
 from codesk.sensing.frame_diff import FrameDiffDetector, VisualChangeResult
-from codesk.sensing.ocr import LocalOCREngine
+from codesk.sensing.ocr import LocalOCREngine, OCRResult
 from codesk.sensing.screen_capture import CapturedFrame
+from codesk.sensing.visual_gate import TieredVisualGate
 
 
 @dataclass(slots=True)
@@ -132,6 +134,10 @@ class AgentHarness:
         strategy_registry: StrategyRegistry | None = None,
         daily_kb: DailyKnowledgeBase | None = None,
         on_trace: Callable[[TraceSpan], None] | None = None,
+        visual_gate: TieredVisualGate | None = None,
+        vision_analyzer: Callable[..., str | None] | None = None,
+        vision_available_fn: Callable[[], bool] | None = None,
+        async_vlm: bool = False,
     ) -> None:
         self.store = store or CoDeskStore(":memory:")
         self.llm_gateway = llm_gateway or LLMGateway()
@@ -147,6 +153,10 @@ class AgentHarness:
             llm_gateway=self.llm_gateway
         )
         self.daily_kb = daily_kb or DailyKnowledgeBase(store=self.store)
+        self.visual_gate = visual_gate or TieredVisualGate()
+        self.vision_analyzer = vision_analyzer
+        self.vision_available_fn = vision_available_fn
+        self.async_vlm = async_vlm
 
         self.companion_cue = CompanionCueStrategy()
         if strategy_registry is not None:
@@ -193,15 +203,25 @@ class AgentHarness:
         injected_ocr: str | None = None,
         injected_ax: AXWindowSnapshot | None = None,
         capture_mode: str = "pixel_only",
+        force_vlm: bool = False,
+        goal_title: str = "",
     ) -> tuple[FrameEvent, VisualChangeResult, PetState]:
-        """Run upstream sensing (FrameDiff -> OCR -> optional AX) and buffer FrameEvent."""
+        """Run tiered sensing (L0 diff-skip -> L1 local OCR/AX -> L2 threshold VLM) and buffer FrameEvent."""
         t0 = time.perf_counter()
         diff_res = self.frame_diff.analyze(frame)
+        is_first_frame = len(self._session_events.get(session_id, [])) == 0
 
-        ocr_res = self.ocr_engine.extract(
-            frame.image_bytes,
-            injected_text=injected_ocr,
-        )
+        if (
+            injected_ocr is None
+            and not is_first_frame
+            and self.visual_gate.should_skip_l1(diff_res.diff_score, force_vlm=force_vlm)
+        ):
+            ocr_res = OCRResult(text="", blocks=[], engine="l0_diff_skip", latency_ms=0.0)
+        else:
+            ocr_res = self.ocr_engine.extract(
+                frame.image_bytes,
+                injected_text=injected_ocr,
+            )
 
         self.ax_extractor.enabled = capture_mode == "pixel_plus_ax"
         ax_snap = self.ax_extractor.capture_snapshot(injected=injected_ax)
@@ -209,8 +229,23 @@ class AgentHarness:
         resolved_app = app_hint or (ax_snap.app_name if ax_snap.available else "") or "Desktop"
         resolved_title = window_title or (ax_snap.window_title if ax_snap.available else "")
 
+        vlm_ready = bool(
+            self.vision_analyzer is not None
+            and (self.vision_available_fn() if self.vision_available_fn is not None else True)
+        )
+        gate_decision = self.visual_gate.evaluate(
+            diff_score=diff_res.diff_score,
+            active_sec=frame.active_sec,
+            ocr_text=ocr_res.text,
+            app_name=resolved_app,
+            window_title=resolved_title,
+            vlm_available=vlm_ready,
+            force_vlm=force_vlm,
+            is_first_frame=is_first_frame,
+        )
+
         image_b64 = ""
-        if diff_res.is_keyframe and frame.image_bytes:
+        if (diff_res.is_keyframe or gate_decision.tier == "L2_VLM") and frame.image_bytes:
             _, image_b64 = self.frame_diff.crop_evidence_slice(
                 frame.image_bytes, diff_res.changed_bbox
             )
@@ -223,13 +258,60 @@ class AgentHarness:
             window_title=resolved_title,
             ocr_text=ocr_res.text,
             diff_score=diff_res.diff_score,
-            is_keyframe=diff_res.is_keyframe,
+            is_keyframe=diff_res.is_keyframe or gate_decision.tier == "L2_VLM",
             is_static=diff_res.is_static,
             changed_bbox=diff_res.changed_bbox,
             image_b64=image_b64,
             ax_summary=ax_snap.tree_summary if ax_snap.available else "",
         )
         self._session_events.setdefault(session_id, []).append(event)
+
+        if gate_decision.tier == "L2_VLM" and self.vision_analyzer is not None and frame.image_bytes:
+            img_copy = bytes(frame.image_bytes)
+            ocr_copy = ocr_res.text
+            analyzer = self.vision_analyzer
+
+            def _run_l2_vlm() -> None:
+                vt0 = time.perf_counter()
+                try:
+                    summary = analyzer(
+                        img_copy,
+                        app_name=resolved_app,
+                        window_title=resolved_title,
+                        ocr_snippet=ocr_copy,
+                        goal_title=goal_title,
+                    )
+                except Exception:
+                    summary = None
+                v_ms = (time.perf_counter() - vt0) * 1000.0
+                if summary:
+                    event.ocr_text = (
+                        f"{event.ocr_text}\n[VLM视觉] {summary}".strip()
+                        if event.ocr_text
+                        else f"[VLM视觉] {summary}"
+                    )
+                self._emit_trace(
+                    session_id=session_id,
+                    kind="SENSING",
+                    title=f"L2 视觉模型看图 [{resolved_app}]",
+                    summary=(
+                        f"reason={gate_decision.reason}, diff={diff_res.diff_score:.3f} -> "
+                        + (summary[:80] if summary else "无返回/已降级")
+                    ),
+                    duration_ms=v_ms,
+                    payload={
+                        "session_id": session_id,
+                        "event_id": event.event_id,
+                        "tier": "L2_VLM",
+                        "reason": gate_decision.reason,
+                        "vlm_ok": bool(summary),
+                    },
+                )
+
+            if self.async_vlm and not force_vlm:
+                threading.Thread(target=_run_l2_vlm, name="codesk-l2-vlm", daemon=True).start()
+            else:
+                _run_l2_vlm()
 
         pet_state = self.companion_cue.transition_for_frame(
             session_active=True,
@@ -241,10 +323,10 @@ class AgentHarness:
         self._emit_trace(
             session_id=session_id,
             kind="SENSING",
-            title=f"帧感知 [{resolved_app}]",
+            title=f"帧感知 [{resolved_app}] · {gate_decision.tier}",
             summary=(
-                f"diff={diff_res.diff_score:.3f}, keyframe={diff_res.is_keyframe}, "
-                f"static={diff_res.is_static}, ocr={ocr_res.engine}, ax={ax_snap.available}"
+                f"tier={gate_decision.tier}({gate_decision.reason}), diff={diff_res.diff_score:.3f}, "
+                f"keyframe={diff_res.is_keyframe}, static={diff_res.is_static}, ocr={ocr_res.engine}, ax={ax_snap.available}"
             ),
             duration_ms=elapsed_ms,
             payload={
@@ -253,6 +335,7 @@ class AgentHarness:
                 "active_sec": round(frame.active_sec, 2),
                 "capture_mode": capture_mode,
                 "diff": diff_res.to_dict(),
+                "visual_gate": gate_decision.to_dict(),
                 "ocr_engine": ocr_res.engine,
                 "ax_available": ax_snap.available,
                 "pet_state": pet_state.value,

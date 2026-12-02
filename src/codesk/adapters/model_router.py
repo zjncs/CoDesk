@@ -86,6 +86,41 @@ class ModelRouter:
             prefix_cache_reused=prefix_cache_reused,
         )
 
+    def analyze_vision_image(
+        self,
+        image_bytes: bytes,
+        *,
+        app_name: str = "",
+        window_title: str = "",
+        ocr_snippet: str = "",
+        goal_title: str = "",
+    ) -> str | None:
+        """Run L2 multimodal VLM analysis via the configured Vision tier and record usage."""
+        tier = self._settings.vision
+        gw = self._gateway_for(tier)
+        if not gw.is_online:
+            return None
+        t0 = time.perf_counter()
+        res = gw.analyze_screen_image(
+            image_bytes,
+            app_name=app_name,
+            window_title=window_title,
+            ocr_snippet=ocr_snippet,
+            goal_title=goal_title,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if self.ledger is not None:
+            self.ledger.record(
+                tier="vision",
+                model=tier.model if res else "offline",
+                prompt_tokens=280 + estimate_tokens(ocr_snippet),
+                completion_tokens=estimate_tokens(res or ""),
+                cached_tokens=0,
+                latency_ms=elapsed_ms,
+                prefix_hash="l2_vlm",
+            )
+        return res
+
     def complete_chat(
         self,
         *,

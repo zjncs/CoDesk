@@ -239,6 +239,11 @@ class CoDeskHub:
             llm_gateway=self.llm_gateway,
             privacy_gate=self.privacy_gate,
             daily_kb=self.daily_kb,
+            vision_analyzer=self.model_router.analyze_vision_image,
+            vision_available_fn=lambda: self.model_router._gateway_for(
+                self.settings_manager.settings.vision
+            ).is_online,
+            async_vlm=not offline_capture,
         )
 
         self.broadcaster = _Broadcaster()
@@ -305,6 +310,7 @@ class CoDeskHub:
             self._session_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
             self._clock.start(now=now)
             self.harness.frame_diff.reset()
+            self.harness.visual_gate.reset()
             self._pet_state = PetState.COMPANION_QUIET
             self._cue_text = "安静陪伴中 · 仅在显著变化时记录"
 
@@ -617,6 +623,7 @@ class CoDeskHub:
                 injected_ocr=injected_ocr,
                 injected_ax=injected_ax,
                 capture_mode=self._capture_mode,
+                goal_title=self._goal_title,
             )
             self._pet_state = pet_state
 
@@ -867,6 +874,7 @@ class CoDeskHub:
                 "traces": traces,
                 "chat_history": list(self._chat_history),
                 "preference_rules": rules,
+                "visual_gate": self.harness.visual_gate.stats(),
             }
 
     def get_settings(self) -> dict[str, Any]:
