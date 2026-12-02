@@ -11,6 +11,7 @@ from typing import Any
 
 # Approximate CNY per 1M tokens (China mainland list price reference)
 _DEFAULT_PRICE_PER_M: dict[str, tuple[float, float]] = {
+    "qwen3-vl-plus": (1.0, 10.0),
     "qwen-vl-plus": (1.0, 10.0),
     "qwen-vl-max": (3.0, 9.0),
     "qwen-plus": (2.0, 8.0),

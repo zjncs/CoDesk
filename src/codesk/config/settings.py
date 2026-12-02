@@ -52,7 +52,7 @@ class CoDeskSettings:
     allow_cloud: bool = False
     resume_capture: bool = False
     vision: ModelTierConfig = field(
-        default_factory=lambda: ModelTierConfig(model="qwen-vl-plus")
+        default_factory=lambda: ModelTierConfig(model="qwen3-vl-plus")
     )
     chat: ModelTierConfig = field(
         default_factory=lambda: ModelTierConfig(model="qwen-plus")

@@ -46,10 +46,6 @@
         "to": "backend/pyproject.toml"
       },
       {
-        "from": "../bin/codesk-ocr",
-        "to": "backend/bin/codesk-ocr"
-      },
-      {
         "from": "../bin/codesk-engine",
         "to": "backend/engine"
       }

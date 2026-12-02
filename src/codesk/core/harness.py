@@ -141,11 +141,13 @@ class AgentHarness:
         vision_analyzer: Callable[..., str | None] | None = None,
         vision_available_fn: Callable[[], bool] | None = None,
         async_vlm: bool = False,
+        enable_ocr: bool = False,
     ) -> None:
         self.store = store or CoDeskStore(":memory:")
         self.llm_gateway = llm_gateway or LLMGateway()
         self.frame_diff = frame_diff or FrameDiffDetector()
         self.ocr_engine = ocr_engine or LocalOCREngine()
+        self.enable_ocr = enable_ocr
         self.ax_extractor = ax_extractor or MacAXExtractor(enabled=False)
         self.privacy_gate = privacy_gate or PrivacyGate()
         self.graph_compiler = graph_compiler or WorkspaceGraphCompiler()
@@ -223,9 +225,15 @@ class AgentHarness:
         resolved_title = window_title or (ax_snap.window_title if ax_snap.available else "")
         window_changed = bool(history and (resolved_app, resolved_title) != (history[-1].app_hint, history[-1].window_title))
 
-        if (
-            injected_ocr is None
-            and not is_first_frame
+        if injected_ocr is not None:
+            ocr_res = self.ocr_engine.extract(
+                frame.image_bytes,
+                injected_text=injected_ocr,
+            )
+        elif not self.enable_ocr:
+            ocr_res = OCRResult(text="", blocks=[], engine="disabled_vlm_only", latency_ms=0.0)
+        elif (
+            not is_first_frame
             and not window_changed
             and self.visual_gate.should_skip_l1(diff_res.diff_score, force_vlm=force_vlm)
         ):
@@ -233,7 +241,7 @@ class AgentHarness:
         else:
             ocr_res = self.ocr_engine.extract(
                 frame.image_bytes,
-                injected_text=injected_ocr,
+                injected_text=None,
             )
 
         vlm_ready = bool(
