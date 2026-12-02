@@ -58,6 +58,34 @@ class ChatRequest(BaseModel):
     text: str | None = None
     message: str | None = None
     session_id: str | None = None
+    condition: str | None = None
+
+
+class ExperimentConditionRequest(BaseModel):
+    condition: str = "goal_and_materials"
+
+
+class MaterialCreateRequest(BaseModel):
+    kind: str = "url"
+    label: str = ""
+    url: str = ""
+    app_name: str = ""
+    window_title: str = ""
+    screenshot_b64: str = ""
+    status: str = "whitelisted"
+    goal_title: str | None = None
+
+
+class MaterialDecisionRequest(BaseModel):
+    action: str = "accept"
+
+
+class PersonalKnowledgeRequest(BaseModel):
+    title: str
+    method_text: str
+    condition_text: str = ""
+    source_ref: str = ""
+    goal_title: str | None = None
 
 
 class FrameIngestRequest(BaseModel):
@@ -391,7 +419,110 @@ def create_app(hub: CoDeskHub | None = None) -> FastAPI:
         text = (body.text or body.message or "").strip()
         if not text:
             raise HTTPException(status_code=422, detail="Chat text is required.")
-        return active_hub.chat(text, session_id=body.session_id)
+        return active_hub.chat(text, session_id=body.session_id, condition=body.condition)
+
+    @app.post("/api/experiment/condition")
+    async def api_experiment_condition(body: ExperimentConditionRequest) -> dict[str, Any]:
+        try:
+            cond = active_hub.set_experiment_condition(body.condition)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"experiment_condition": cond}
+
+    @app.get("/api/materials")
+    async def api_list_materials(goal_title: str | None = None) -> dict[str, Any]:
+        return active_hub.list_materials(goal_title=goal_title)
+
+    @app.post("/api/materials")
+    async def api_add_material(body: MaterialCreateRequest) -> dict[str, Any]:
+        mat = active_hub.add_material(
+            kind=body.kind,
+            label=body.label,
+            url=body.url,
+            app_name=body.app_name,
+            window_title=body.window_title,
+            screenshot_b64=body.screenshot_b64,
+            status=body.status,
+            goal_title=body.goal_title,
+        )
+        return {"material": mat, "materials": active_hub.list_materials(body.goal_title)}
+
+    @app.post("/api/materials/{material_id}/decision")
+    async def api_decide_material(material_id: str, body: MaterialDecisionRequest) -> dict[str, Any]:
+        try:
+            res = active_hub.decide_material(material_id, body.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if res is None:
+            raise HTTPException(status_code=404, detail="未找到该材料。")
+        return {"result": res, "materials": active_hub.list_materials()}
+
+    @app.get("/api/materials/{material_id}/screenshot")
+    async def api_material_screenshot(material_id: str) -> dict[str, Any]:
+        snap = active_hub.get_material_screenshot(material_id)
+        if snap is None:
+            raise HTTPException(status_code=404, detail="该材料没有保存画面快照。")
+        return snap
+
+    @app.get("/api/timeline")
+    async def api_timeline(session_id: str | None = None, limit: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
+        return {"items": active_hub.get_timeline(session_id=session_id, limit=limit)}
+
+    @app.get("/api/timeline/{event_id}/screenshot")
+    async def api_timeline_screenshot(event_id: str, session_id: str | None = None) -> dict[str, Any]:
+        snap = active_hub.get_event_screenshot(event_id, session_id=session_id)
+        if snap is None:
+            raise HTTPException(status_code=404, detail="未找到对应的原始画面。")
+        return snap
+
+    @app.get("/api/knowledge")
+    async def api_list_knowledge() -> dict[str, Any]:
+        return {"items": active_hub.list_personal_knowledge()}
+
+    @app.post("/api/knowledge")
+    async def api_create_knowledge(body: PersonalKnowledgeRequest) -> dict[str, Any]:
+        try:
+            item = active_hub.save_personal_knowledge(
+                title=body.title,
+                method_text=body.method_text,
+                condition_text=body.condition_text,
+                source_ref=body.source_ref,
+                goal_title=body.goal_title,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"item": item, "items": active_hub.list_personal_knowledge()}
+
+    @app.put("/api/knowledge/{item_id}")
+    async def api_update_knowledge(item_id: str, body: PersonalKnowledgeRequest) -> dict[str, Any]:
+        try:
+            item = active_hub.save_personal_knowledge(
+                item_id=item_id,
+                title=body.title,
+                method_text=body.method_text,
+                condition_text=body.condition_text,
+                source_ref=body.source_ref,
+                goal_title=body.goal_title,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"item": item, "items": active_hub.list_personal_knowledge()}
+
+    @app.delete("/api/knowledge/{item_id}")
+    async def api_delete_knowledge(item_id: str) -> dict[str, Any]:
+        deleted = active_hub.delete_personal_knowledge(item_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="未找到该知识条目。")
+        return {"deleted": True, "items": active_hub.list_personal_knowledge()}
+
+    @app.get("/api/debug/runs")
+    async def api_debug_runs(limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
+        return {"items": active_hub.list_debug_runs(limit=limit)}
+
+    @app.delete("/api/debug/runs")
+    async def api_clear_debug_runs(session_id: str | None = None) -> dict[str, Any]:
+        cleared = active_hub.clear_debug_runs(session_id=session_id)
+        return {"cleared": cleared}
 
     @app.post("/api/task/dismiss")
     async def api_dismiss_task() -> dict[str, bool]:

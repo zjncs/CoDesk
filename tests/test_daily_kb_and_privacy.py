@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 from codesk.adapters.store import CoDeskStore
@@ -16,11 +17,12 @@ def test_daily_kb_goals_preferences_and_report(tmp_path: Path) -> None:
     db_file = tmp_path / "codesk_daily.db"
     store = CoDeskStore(db_file)
     try:
+        today = date.today().isoformat()
         kb = DailyKnowledgeBase(store=store)
         goal = kb.set_goal(
             "完成 UIST 2027 架构文档与测试",
             target_minutes=90,
-            date_str="2026-12-02",
+            date_str=today,
         )
         assert goal.status == "active"
         updated = kb.record_progress(45.0, goal_id=goal.goal_id)
@@ -62,14 +64,14 @@ def test_daily_kb_goals_preferences_and_report(tmp_path: Path) -> None:
         )
         store.save_capsule(cap_conf)
 
-        report = kb.generate_daily_report(date_str="2026-12-02")
-        assert report.date_str == "2026-12-02"
+        report = kb.generate_daily_report(date_str=today)
+        assert report.date_str == today
         assert report.capsules_confirmed == 1
         assert report.total_active_min == 95.0
         assert len(report.key_learnings) == 1
         assert len(report.unfinished_stop_points) == 1
         assert "明日开场建议" in report.next_day_suggestion
-        assert "# CoDesk 一日陪伴日报 (2026-12-02)" in report.markdown
+        assert f"# CoDesk 一日陪伴日报 ({today})" in report.markdown
     finally:
         store.close()
 

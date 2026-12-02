@@ -263,6 +263,8 @@ class CoDeskHub:
         self._last_result: HarnessResult | None = None
         self._task_tracker = TaskTracker()
         self._target_minutes = 60
+        self._experiment_condition: str = "goal_and_materials"
+        self.prompt_version: str = "v2.0-whitelist"
 
     # -- Normalization helpers --
 
@@ -661,8 +663,15 @@ class CoDeskHub:
                 event, self._goal_title, self._target_minutes, idle_seconds=idle_seconds
             ) if safe_events else ""
             task_state = dict(self._task_tracker.state)
+            new_candidate = (
+                self._maybe_register_candidate_material(event)
+                if safe_events
+                else None
+            )
 
         self.broadcaster.publish("task", task_state)
+        if new_candidate is not None:
+            self.broadcaster.publish("material_candidate", new_candidate)
         if cue:
             self.broadcaster.publish("task_cue", {"text": cue})
         self.broadcaster.publish(
@@ -674,6 +683,7 @@ class CoDeskHub:
             "event": event.to_dict(),
             "diff": diff_res.to_dict(),
             "pet_state": pet_state.value,
+            "new_candidate": new_candidate,
         }
 
     # -- Daily Goal, Capsule Feedback, Privacy Redaction, Chat, Daily Report --
@@ -823,32 +833,394 @@ class CoDeskHub:
             self.context_assembler = ContextAssembler()
             self._task_tracker = TaskTracker()
             self._purge_capsule_memory(purged_ids)
+            self.store.clear_debug_runs(sid)
             self.store.checkpoint_privacy()
             snapshot = self.get_state()
 
         self.broadcaster.publish("state", snapshot)
         return receipt
 
-    def chat(self, text: str, *, session_id: str | None = None) -> dict[str, Any]:
-        """Zero-context stuck-chat grounded in current session graph & capsules."""
+    def set_experiment_condition(self, condition: str) -> str:
+        """Switch between 'goal_and_materials' and 'screen_only' A/B study conditions."""
+        norm = (condition or "goal_and_materials").strip().lower()
+        if norm not in {"goal_and_materials", "screen_only"}:
+            raise ValueError("实验条件必须是 'goal_and_materials' 或 'screen_only'。")
+        with self._lock:
+            self._experiment_condition = norm
+            snapshot = self.get_state()
+        self.broadcaster.publish("state", snapshot)
+        return norm
+
+    # -- Goal Materials & Whitelist (Reference Scope, Not Blocker) --
+
+    def _active_goal_key(self, goal_title: str | None = None) -> str:
+        resolved = (goal_title if goal_title is not None else self._goal_title).strip()
+        return resolved or "默认目标"
+
+    def list_materials(self, goal_title: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            resolved = self._active_goal_key(goal_title)
+            items = self.store.list_materials(resolved, include_screenshot=False)
+            return {
+                "goal_title": resolved,
+                "whitelisted": [m for m in items if m["status"] == "whitelisted"],
+                "candidates": [m for m in items if m["status"] == "candidate"],
+                "dismissed": [m for m in items if m["status"] == "dismissed"],
+            }
+
+    def add_material(
+        self,
+        *,
+        kind: str = "url",
+        label: str = "",
+        url: str = "",
+        app_name: str = "",
+        window_title: str = "",
+        screenshot_b64: str = "",
+        status: str = "whitelisted",
+        goal_title: str | None = None,
+    ) -> dict[str, Any]:
+        norm_kind = (kind or "url").strip().lower()
+        if norm_kind not in {"url", "app", "snapshot"}:
+            norm_kind = "url"
+        norm_status = (status or "whitelisted").strip().lower()
+        if norm_status not in {"whitelisted", "candidate", "dismissed"}:
+            norm_status = "whitelisted"
+        clean_url = url.strip()
+        if norm_kind == "url" and clean_url and not clean_url.startswith(("http://", "https://")):
+            if "." in clean_url and " " not in clean_url:
+                clean_url = f"https://{clean_url}"
+        clean_label = (label or clean_url or window_title or app_name or "未命名材料").strip()
+        with self._lock:
+            resolved_goal = self._active_goal_key(goal_title)
+            mat = self.store.save_material(
+                material_id=f"mat_{uuid.uuid4().hex[:10]}",
+                goal_title=resolved_goal,
+                kind=norm_kind,
+                label=clean_label,
+                url=clean_url,
+                app_name=app_name.strip(),
+                window_title=window_title.strip(),
+                screenshot_b64=screenshot_b64,
+                status=norm_status,
+                created_at=self._time_fn(),
+            )
+            materials_view = self.list_materials(resolved_goal)
+        self.broadcaster.publish("materials", materials_view)
+        return {k: v for k, v in mat.items() if k != "screenshot_b64"}
+
+    def decide_material(self, material_id: str, action: str) -> dict[str, Any] | None:
+        norm_action = (action or "").strip().lower()
+        with self._lock:
+            existing = self.store.get_material(material_id)
+            if existing is None:
+                return None
+            goal_title = existing["goal_title"]
+            if norm_action == "delete":
+                self.store.delete_material(material_id)
+                result: dict[str, Any] = {"material_id": material_id, "status": "deleted"}
+            elif norm_action in {"accept", "whitelist"}:
+                updated = self.store.update_material_status(material_id, "whitelisted")
+                result = {k: v for k, v in (updated or {}).items() if k != "screenshot_b64"}
+            elif norm_action in {"dismiss", "ignore"}:
+                updated = self.store.update_material_status(material_id, "dismissed")
+                result = {k: v for k, v in (updated or {}).items() if k != "screenshot_b64"}
+            else:
+                raise ValueError("不支持的材料操作，请使用 accept、dismiss 或 delete。")
+            materials_view = self.list_materials(goal_title)
+        self.broadcaster.publish("materials", materials_view)
+        return result
+
+    def get_material_screenshot(self, material_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            mat = self.store.get_material(material_id)
+            if mat is None or not mat.get("screenshot_b64"):
+                return None
+            return {
+                "material_id": mat["material_id"],
+                "label": mat["label"],
+                "app_name": mat["app_name"],
+                "window_title": mat["window_title"],
+                "image_b64": mat["screenshot_b64"],
+            }
+
+    def _maybe_register_candidate_material(self, event: Any) -> dict[str, Any] | None:
+        """Surface newly opened apps/windows as optional candidates—never block or judge as distracted."""
+        app = (getattr(event, "app_hint", "") or "").strip()
+        win = (getattr(event, "window_title", "") or "").strip()
+        if not app or app.lower() in {"desktop", "codesk", "electron", "finder"}:
+            return None
+        resolved_goal = self._active_goal_key()
+        existing = self.store.list_materials(resolved_goal, include_screenshot=False)
+        app_l = app.lower()
+        win_l = win.lower()[:80]
+        for m in existing:
+            m_app = (m.get("app_name") or "").strip().lower()
+            m_win = (m.get("window_title") or "").strip().lower()[:80]
+            if m_app == app_l and (not win_l or m_win == win_l or not m_win):
+                return None
+        label = f"{app} · {win[:48]}" if win else app
+        mat = self.store.save_material(
+            material_id=f"mat_{uuid.uuid4().hex[:10]}",
+            goal_title=resolved_goal,
+            kind="app",
+            label=label,
+            app_name=app,
+            window_title=win,
+            screenshot_b64=getattr(event, "image_b64", "") or "",
+            status="candidate",
+            created_at=self._time_fn(),
+        )
+        return {k: v for k, v in mat.items() if k != "screenshot_b64"}
+
+    # -- Chronological Verifiable Timeline & Original Screenshots --
+
+    def get_timeline(self, *, session_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        """Return compact chronological verifiable events; every item links back to its original frame."""
+        with self._lock:
+            sid = session_id or self._session_id
+            if not sid and self.harness._session_events:
+                sid = next(reversed(self.harness._session_events.keys()))
+            if not sid:
+                return []
+            events = self.harness.get_session_events(sid)
+            out: list[dict[str, Any]] = []
+            prev_app_win: tuple[str, str] | None = None
+            for idx, ev in enumerate(events):
+                app_win = (ev.app_hint, ev.window_title)
+                switched = prev_app_win is not None and app_win != prev_app_win
+                prev_app_win = app_win
+                has_summary = bool((ev.ocr_text or "").strip())
+                keep = idx == 0 or ev.is_keyframe or switched or has_summary
+                if not keep:
+                    continue
+                if ev.is_static and not has_summary:
+                    summary = "画面静止（不推断思维）"
+                    reason = "static_snapshot"
+                elif has_summary:
+                    summary = ev.readable_text()[:240]
+                    reason = "vlm_or_text_change"
+                elif switched:
+                    summary = f"切换到 {ev.app_hint}" + (f" · {ev.window_title[:60]}" if ev.window_title else "")
+                    reason = "window_switch"
+                else:
+                    summary = f"画面变化（Δ={ev.diff_score:.2f}）"
+                    reason = "pixel_diff_keyframe"
+                out.append({
+                    "event_id": ev.event_id,
+                    "session_id": sid,
+                    "clock": datetime.fromtimestamp(ev.timestamp_ms / 1000.0).strftime("%H:%M:%S"),
+                    "active_sec": round(ev.active_sec, 1),
+                    "app_hint": ev.app_hint,
+                    "window_title": ev.window_title,
+                    "diff_score": round(ev.diff_score, 4),
+                    "is_static": ev.is_static,
+                    "is_keyframe": ev.is_keyframe,
+                    "selection_reason": reason,
+                    "summary": summary,
+                    "has_screenshot": bool(ev.image_b64),
+                })
+            return out[-limit:]
+
+    def get_event_screenshot(self, event_id: str, session_id: str | None = None) -> dict[str, Any] | None:
+        """Retrieve the original captured frame for a chronological timeline item."""
+        with self._lock:
+            search_sids = (
+                [session_id]
+                if session_id
+                else list(reversed(list(self.harness._session_events.keys())))
+            )
+            for sid in search_sids:
+                for ev in self.harness.get_session_events(sid):
+                    if ev.event_id == event_id:
+                        return {
+                            "event_id": ev.event_id,
+                            "session_id": sid,
+                            "clock": datetime.fromtimestamp(ev.timestamp_ms / 1000.0).strftime("%H:%M:%S"),
+                            "app_hint": ev.app_hint,
+                            "window_title": ev.window_title,
+                            "summary": ev.readable_text()[:240] if ev.ocr_text else ("画面静止（不推断思维）" if ev.is_static else f"画面变化（Δ={ev.diff_score:.2f}）"),
+                            "image_b64": ev.image_b64,
+                        }
+            return None
+
+    # -- Reusable Personal Knowledge (Confirmed, Source-Anchored Only) --
+
+    def list_personal_knowledge(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self.store.list_personal_knowledge()
+
+    def save_personal_knowledge(
+        self,
+        *,
+        title: str,
+        method_text: str,
+        condition_text: str = "",
+        source_ref: str = "",
+        item_id: str | None = None,
+        goal_title: str | None = None,
+    ) -> dict[str, Any]:
+        clean_title = title.strip()
+        clean_method = method_text.strip()
+        if not clean_title or not clean_method:
+            raise ValueError("标题与可复用方法/排错步骤不能为空。")
+        kid = (item_id or f"pk_{uuid.uuid4().hex[:10]}").strip()
+        with self._lock:
+            resolved_goal = (goal_title if goal_title is not None else self._goal_title).strip()
+            item = self.store.save_personal_knowledge(
+                item_id=kid,
+                title=clean_title,
+                method_text=clean_method,
+                condition_text=condition_text.strip(),
+                source_ref=source_ref.strip(),
+                goal_title=resolved_goal,
+                created_at=self._time_fn(),
+            )
+            kb_dir = self.memory_vault.root / "knowledge"
+            kb_dir.mkdir(parents=True, exist_ok=True)
+            md_body = (
+                f"# {item['title']}\n\n"
+                f"- **来源目标**: {item['goal_title'] or '通用'}\n"
+                f"- **适用条件**: {item['condition_text'] or '待补充'}\n"
+                f"- **可核对来源**: {item['source_ref'] or '用户手动确认'}\n\n"
+                f"## 判断方法 / 排错步骤\n\n{item['method_text']}\n"
+            )
+            (kb_dir / f"{kid}.md").write_text(md_body, encoding="utf-8")
+            all_items = self.store.list_personal_knowledge()
+        self.broadcaster.publish("knowledge", {"items": all_items})
+        return item
+
+    def delete_personal_knowledge(self, item_id: str) -> bool:
+        with self._lock:
+            deleted = self.store.delete_personal_knowledge(item_id)
+            md_path = self.memory_vault.root / "knowledge" / f"{item_id}.md"
+            if md_path.exists():
+                md_path.unlink()
+            all_items = self.store.list_personal_knowledge()
+        if deleted:
+            self.broadcaster.publish("knowledge", {"items": all_items})
+        return deleted
+
+    def _select_relevant_knowledge(
+        self, query: str, goal_title: str, *, limit: int = 4
+    ) -> list[dict[str, Any]]:
+        """Cross-session retrieval: only bring back saved personal knowledge when relevant."""
+        items = self.store.list_personal_knowledge()
+        if not items:
+            return []
+        q_lower = (query or "").lower()
+        g_lower = (goal_title or "").strip().lower()
+        tokens = {t for t in q_lower.replace("，", " ").replace("。", " ").split() if len(t) >= 2}
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for item in items:
+            haystack = " ".join([
+                item.get("title", ""),
+                item.get("method_text", ""),
+                item.get("condition_text", ""),
+                item.get("goal_title", ""),
+            ]).lower()
+            score = 0
+            if g_lower and item.get("goal_title", "").strip().lower() == g_lower:
+                score += 2
+            for tok in tokens:
+                if tok in haystack:
+                    score += 3
+            if any(ch in haystack for ch in q_lower if "\u4e00" <= ch <= "\u9fff"):
+                overlap = sum(1 for ch in set(q_lower) if "\u4e00" <= ch <= "\u9fff" and ch in haystack)
+                if overlap >= 2:
+                    score += overlap
+            if score > 0:
+                scored.append((score, item))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:limit]]
+
+    # -- R&D Debug Audit Runs --
+
+    def list_debug_runs(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            return self.store.list_debug_runs(limit=limit)
+
+    def clear_debug_runs(self, session_id: str | None = None) -> int:
+        with self._lock:
+            return self.store.clear_debug_runs(session_id=session_id)
+
+    def chat(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        condition: str | None = None,
+    ) -> dict[str, Any]:
+        """Companion chat supporting A/B conditions ('goal_and_materials' vs 'screen_only') + R&D debug audit."""
         with self._lock:
             sid = session_id or self._session_id or "daily"
-            rules = self.daily_kb.list_preference_rules()
+            cond = (condition or self._experiment_condition).strip().lower()
+            if cond not in {"goal_and_materials", "screen_only"}:
+                cond = self._experiment_condition
+
+            rules = self.daily_kb.list_preference_rules() if cond == "goal_and_materials" else []
             prefix = self.prompt_composer.build_static_prefix(
-                task_prompt_file="stuck_chat.txt", preference_rules=rules, scope_filter=self._goal_title or "global",
+                task_prompt_file="stuck_chat.txt",
+                preference_rules=rules,
+                scope_filter=(self._goal_title or "global") if cond == "goal_and_materials" else "global",
             )
             chat_turns = list(self._chat_history)
-            memory = self.slot_router.retrieve_for_context(text, project=self._goal_title)
+            if cond == "goal_and_materials":
+                memory = self.slot_router.retrieve_for_context(text, project=self._goal_title)
+                whitelisted = self.list_materials()["whitelisted"]
+                timeline = self.get_timeline(session_id=sid, limit=12)
+                knowledge = self._select_relevant_knowledge(text, self._goal_title, limit=4)
+            else:
+                memory = ""
+                whitelisted = []
+                timeline = []
+                knowledge = []
+
             res = self.harness.chat(
-                sid, text, goal_title=self._goal_title, context_assembler=self.context_assembler,
-                static_prefix=prefix, chat_turns=chat_turns, memory_context=memory,
+                sid,
+                text,
+                goal_title=self._goal_title if cond == "goal_and_materials" else "",
+                context_assembler=self.context_assembler,
+                static_prefix=prefix,
+                chat_turns=chat_turns,
+                memory_context=memory,
+                experiment_condition=cond,
+                whitelisted_materials=whitelisted,
+                timeline_evidence=timeline,
+                personal_knowledge=knowledge,
+                prompt_version=self.prompt_version,
             )
             now = self._time_fn()
+            self.store.save_debug_run(
+                run_id=f"dbg_{uuid.uuid4().hex[:10]}",
+                session_id=sid,
+                ts=now,
+                clock=datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+                kind="chat",
+                experiment_condition=cond,
+                prompt_version=self.prompt_version,
+                user_question=res["user_message"],
+                model_output=res["reply"],
+                payload={
+                    "goal_title": self._goal_title if cond == "goal_and_materials" else "",
+                    "selected_frames": res.get("selected_frames", []),
+                    "used_materials": res.get("used_materials", []),
+                    "used_knowledge": res.get("used_knowledge", []),
+                    "latency_ms": res.get("latency_ms", 0.0),
+                },
+            )
             self._chat_history.append(
                 {"role": "user", "text": res["user_message"], "content": res["user_message"], "ts": now}
             )
             self._chat_history.append(
-                {"role": "assistant", "text": res["reply"], "content": res["reply"], "ts": now}
+                {
+                    "role": "assistant",
+                    "text": res["reply"],
+                    "content": res["reply"],
+                    "ts": now,
+                    "experiment_condition": cond,
+                    "goal_title": self._goal_title,
+                }
             )
             if len(self._chat_history) > 100:
                 self._chat_history = self._chat_history[-100:]
@@ -859,6 +1231,7 @@ class CoDeskHub:
                 "role": "assistant",
                 "content": res["reply"],
                 "session_id": res["session_id"],
+                "experiment_condition": cond,
             },
         )
         return res
@@ -943,6 +1316,10 @@ class CoDeskHub:
                 "target_minutes": self._target_minutes,
                 "preference_rules": rules,
                 "visual_gate": self.harness.visual_gate.stats(),
+                "experiment_condition": self._experiment_condition,
+                "prompt_version": self.prompt_version,
+                "materials": self.list_materials(),
+                "personal_knowledge_count": len(self.store.list_personal_knowledge()),
             }
 
     def dismiss_task_cue(self) -> None:

@@ -742,25 +742,22 @@ class AgentHarness:
         static_prefix: str = "",
         chat_turns: list[dict] | None = None,
         memory_context: str = "",
+        experiment_condition: str = "goal_and_materials",
+        whitelisted_materials: list[dict[str, Any]] | None = None,
+        timeline_evidence: list[dict[str, Any]] | None = None,
+        personal_knowledge: list[dict[str, Any]] | None = None,
+        prompt_version: str = "v2.0-whitelist",
     ) -> dict[str, Any]:
-        """Zero-context stuck-chat grounded in current session graph & capsules."""
+        """Grounded companion chat supporting A/B conditions ('goal_and_materials' vs 'screen_only')."""
         t0 = time.perf_counter()
         safe_message = self.privacy_gate.redact_text(user_message)
+        cond = (experiment_condition or "goal_and_materials").strip().lower()
+        if cond not in {"goal_and_materials", "screen_only"}:
+            cond = "goal_and_materials"
+
         current_events = self._session_events.get(session_id, [])
-        graph = self.graph_compiler.compile(session_id, current_events[-12:]) if current_events else self._session_graphs.get(session_id)
-        capsules = [
-            c
-            for c in self.store.list_capsules(session_id=session_id)
-            if c.status != "deleted"
-        ]
-        prefs = [r.rule_text for r in self.daily_kb.list_preference_rules()]
-        ctx = self.companion_cue.build_stuck_chat_context(
-            user_message=safe_message,
-            graph=graph,
-            capsules=capsules,
-            goal_title=goal_title,
-            preference_rules=prefs,
-        )
+        selected_frames: list[dict[str, Any]] = []
+        current_screen: dict[str, Any] = {}
         if current_events:
             latest = current_events[-1]
             visible_text = latest.readable_text()
@@ -770,11 +767,89 @@ class AgentHarness:
                 if candidate.ocr_text:
                     visible_text = candidate.readable_text()
                     break
-            ctx["current_screen"] = {
+            current_screen = {
                 "app": latest.app_hint,
                 "window": latest.window_title,
+                "is_static": latest.is_static,
                 "text": visible_text[:1200],
             }
+            selected_frames.append({
+                "event_id": latest.event_id,
+                "clock": datetime.fromtimestamp(latest.timestamp_ms / 1000.0).strftime("%H:%M:%S"),
+                "app": latest.app_hint,
+                "diff_score": round(latest.diff_score, 4),
+                "reason": "latest_screen",
+            })
+
+        used_materials: list[dict[str, Any]] = []
+        used_knowledge: list[dict[str, Any]] = []
+        capsules: list[ThreeTierCapsule] = []
+
+        if cond == "screen_only":
+            # Baseline condition: current screen + recent Q&A only (no goal, no whitelist, no saved knowledge)
+            ctx: dict[str, Any] = {
+                "user_message": safe_message,
+                "experiment_condition": "screen_only",
+                "current_screen": current_screen,
+                "instruction": "仅根据当前可见屏幕信息回答用户问题，给出下一步可执行建议；不要推断静止画面下的思维状态。",
+            }
+            effective_memory = ""
+        else:
+            graph = (
+                self.graph_compiler.compile(session_id, current_events[-12:])
+                if current_events
+                else self._session_graphs.get(session_id)
+            )
+            capsules = [
+                c
+                for c in self.store.list_capsules(session_id=session_id)
+                if c.status != "deleted"
+            ]
+            prefs = [r.rule_text for r in self.daily_kb.list_preference_rules()]
+            ctx = self.companion_cue.build_stuck_chat_context(
+                user_message=safe_message,
+                graph=graph,
+                capsules=capsules,
+                goal_title=goal_title,
+                preference_rules=prefs,
+            )
+            ctx["experiment_condition"] = "goal_and_materials"
+            if current_screen:
+                ctx["current_screen"] = current_screen
+            if whitelisted_materials:
+                used_materials = [
+                    {
+                        "label": m.get("label", ""),
+                        "kind": m.get("kind", ""),
+                        "url": m.get("url", ""),
+                        "app_name": m.get("app_name", ""),
+                    }
+                    for m in whitelisted_materials[:12]
+                ]
+                ctx["whitelisted_materials"] = used_materials
+            if timeline_evidence:
+                ctx["recent_timeline"] = timeline_evidence[-8:]
+                for ev in timeline_evidence[-5:]:
+                    selected_frames.append({
+                        "event_id": ev.get("event_id", ""),
+                        "clock": ev.get("clock", ""),
+                        "app": ev.get("app_hint", ""),
+                        "diff_score": ev.get("diff_score", 0.0),
+                        "reason": ev.get("selection_reason", "keyframe"),
+                    })
+            if personal_knowledge:
+                used_knowledge = [
+                    {
+                        "title": k.get("title", ""),
+                        "method": k.get("method_text", ""),
+                        "condition": k.get("condition_text", ""),
+                        "source": k.get("source_ref", ""),
+                    }
+                    for k in personal_knowledge[:4]
+                ]
+                ctx["personal_knowledge"] = used_knowledge
+            effective_memory = memory_context
+
         usage = None
         if context_assembler is not None:
             screen = {key: value for key, value in ctx.items() if key != "user_message"}
@@ -782,7 +857,7 @@ class AgentHarness:
                 static_prefix=static_prefix,
                 screen_context=json.dumps(screen, ensure_ascii=False),
                 chat_turns=chat_turns,
-                memory_context=memory_context,
+                memory_context=effective_memory,
                 user_query=context_assembler.budget.trim_text(safe_message, 900),
             )
             reply = self.llm_gateway.answer_stuck_chat(ctx, prompt=(system, user))
@@ -793,12 +868,16 @@ class AgentHarness:
         self._emit_trace(
             session_id=session_id,
             kind="CHAT",
-            title="零解释陪伴对话",
-            summary=f"基于 {len(capsules)} 条胶囊与当前语义图生成回复",
+            title=f"陪伴对话 [{cond}]",
+            summary=f"条件={cond} | 材料={len(used_materials)} | 知识={len(used_knowledge)} | 画面={len(selected_frames)}",
             duration_ms=elapsed_ms,
             payload={
                 "session_id": session_id,
+                "experiment_condition": cond,
+                "prompt_version": prompt_version,
                 "capsule_context_count": len(capsules),
+                "materials_count": len(used_materials),
+                "knowledge_count": len(used_knowledge),
                 "context_usage": usage.to_dict() if usage else {},
                 "offline_fallback": not self.llm_gateway.is_online,
             },
@@ -807,7 +886,12 @@ class AgentHarness:
             "session_id": session_id,
             "user_message": safe_message,
             "reply": reply,
+            "experiment_condition": cond,
+            "prompt_version": prompt_version,
             "context_capsules": [c.capsule_id for c in capsules[:4]],
+            "used_materials": used_materials,
+            "used_knowledge": used_knowledge,
+            "selected_frames": selected_frames,
             "latency_ms": round(elapsed_ms, 2),
         }
 

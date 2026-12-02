@@ -403,6 +403,17 @@ function reportCapture(status) {
 
 ipcMain.handle("codesk:capture-status", () => captureStatus);
 ipcMain.handle("codesk:open-library", () => shell.openPath(path.join(getDataDir(), "memory")));
+ipcMain.handle("codesk:open-material-link", (event, value) => {
+  if (!panelWin || event.sender !== panelWin.webContents) {
+    throw new Error("只能从 CoDesk 工作区打开材料");
+  }
+  if (typeof value !== "string" || value.length > 4096) throw new Error("链接无效");
+  const url = new URL(value);
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("仅支持普通网页链接");
+  }
+  return shell.openExternal(url.href);
+});
 ipcMain.handle("codesk:screen-settings", () => shell.openExternal(
   "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 ));

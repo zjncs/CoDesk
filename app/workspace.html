@@ -8,7 +8,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Minimal Left Sidebar -->
+    <!-- Left Sidebar: Goal Materials Whitelist + Candidates + A/B Switch -->
     <aside class="sidebar">
       <div class="drag-spacer"></div>
       <div class="brand">
@@ -18,15 +18,44 @@
 
       <nav class="nav">
         <button class="nav-item active" data-view="companion">
-          <span class="nav-icon">💬</span><span>陪伴与对话</span>
+          <span class="nav-icon">💬</span><span>当前陪伴</span>
         </button>
         <button class="nav-item" data-view="knowledge">
-          <span class="nav-icon">📚</span><span>知识库与回顾</span>
+          <span class="nav-icon">📚</span><span>个人知识 <span id="kbCountBadge" class="mini-badge"></span></span>
         </button>
         <button class="nav-item" data-view="settings">
-          <span class="nav-icon">⚙️</span><span>设置与隐私</span>
+          <span class="nav-icon">⚙️</span><span>设置与调试</span>
         </button>
       </nav>
+
+      <!-- Whitelist & Goal Materials -->
+      <details id="goalMaterials" class="goal-materials" open>
+        <summary>本轮材料白名单 <span id="materialCount" class="mini-badge"></span></summary>
+        <p id="materialHint" class="material-hint">助手给建议时优先参考这些材料，不会封锁其他应用。</p>
+        <ul id="materialList" class="material-list"></ul>
+
+        <!-- Newly discovered candidate materials -->
+        <div id="candidateWrap" class="candidate-wrap hidden">
+          <div class="candidate-title">新打开的候选材料</div>
+          <ul id="candidateList" class="candidate-list"></ul>
+        </div>
+
+        <form id="materialForm" class="material-form">
+          <input id="materialUrl" type="text" placeholder="添加网址或资料链接…" aria-label="网页链接" maxlength="4096" required />
+          <input id="materialTitle" type="text" placeholder="名称（可选，如：统计讲义）" aria-label="材料名称" maxlength="100" />
+          <button type="submit" class="btn small">加入白名单</button>
+        </form>
+        <p id="materialFeedback" class="material-hint" role="status"></p>
+      </details>
+
+      <!-- A/B Experiment Mode Toggle (Identical Model & UI) -->
+      <div class="ab-box">
+        <div class="ab-label">研究对照模式</div>
+        <div class="ab-toggle" id="conditionToggle">
+          <button type="button" class="ab-btn active" data-cond="goal_and_materials">目标+材料</button>
+          <button type="button" class="ab-btn" data-cond="screen_only">仅看屏对照</button>
+        </div>
+      </div>
 
       <div class="sidebar-footer">
         <div class="timer-row">
@@ -40,73 +69,69 @@
 
     <!-- Main Content Area -->
     <main class="main-area">
-      <!-- View 1: Conversation & Proactive Companion -->
+      <!-- View 1: Current Companion (Timeline + Grounded Chat) -->
       <section id="view-companion" class="view active">
         <div class="top-bar">
           <form id="goalForm" class="goal-form">
-            <span class="goal-prefix">当前目标</span>
-            <input id="goalInput" type="text" placeholder="写下这轮想推进的事，回车生效（例如：完成组会汇报、排查登录接口报错）" />
+            <span class="goal-prefix">本轮目标</span>
+            <input id="goalInput" type="text" placeholder="写下这轮想做的事并回车（例如：上完这节统计课、排查登录报错）" />
           </form>
         </div>
 
         <div id="permAlert" class="perm-alert hidden">
-          <span>需要 macOS 录屏权限才能看懂当前画面</span>
+          <span>需要 macOS 录屏权限才能读取你选定的屏幕变化</span>
           <button id="openPermBtn" class="btn small">打开系统设置</button>
         </div>
 
         <div id="streamScroll" class="stream-scroll">
           <div class="stream-inner">
-            <!-- Proactive Greeting / Resumption -->
-            <div id="proactiveCard" class="proactive-card hidden">
-              <div class="proactive-head">
-                <span class="proactive-tag">上次工作续接</span>
-                <button id="dismissResumption" class="icon-btn" title="收起">✕</button>
+            <!-- Chronological Verifiable Screen Events -->
+            <details id="timelineDetails" class="timeline-card" open>
+              <summary class="timeline-head">
+                <span>屏幕关键变化（按时间排列）</span>
+                <span id="timelineCount" class="mini-badge">0</span>
+              </summary>
+              <div id="timelineList" class="timeline-list">
+                <div class="empty-hint">开启陪伴后，这里只记录画面上可核对的关键变化，每条都能点回原画面；静止画面不做思维推断。</div>
               </div>
-              <div id="proactiveBody" class="proactive-body"></div>
-            </div>
+            </details>
 
-            <!-- Unified Conversation & Proactive Stop-point Feed -->
+            <!-- Grounded Conversation Stream -->
             <div id="chatStream" class="chat-stream"></div>
           </div>
         </div>
 
         <div class="composer-wrap">
           <div class="quick-prompts" id="quickPrompts">
-            <button class="chip" data-prompt="我刚才做到哪一步了？帮我接一下上下文">刚才做到哪了？</button>
-            <button class="chip" data-prompt="看看我现在屏幕上这个画面，有没有什么卡点或建议？">看下当前画面</button>
-            <button class="chip" data-prompt="帮我总结一下这一轮做了什么、下一步该做什么">总结本轮进展</button>
+            <button class="chip" data-prompt="我现在卡住了，结合刚才的画面和材料，下一步该先做什么？">下一步做什么？</button>
+            <button class="chip" data-prompt="帮我接一下刚才中断的地方，不需要我重讲背景">帮我接上刚才进度</button>
+            <button class="chip" data-prompt="这一轮有哪些值得长期保留的判断方法或排错步骤？如果没有就说不用记">提炼可复用方法</button>
           </div>
           <form id="chatForm" class="composer">
-            <textarea id="chatInput" rows="1" placeholder="问 CoDesk，会自动结合你刚才的屏幕和知识库上下文…（Enter 发送，Shift+Enter 换行）"></textarea>
+            <textarea id="chatInput" rows="1" placeholder="直接提问…（Enter 发送，Shift+Enter 换行）"></textarea>
             <button type="submit" id="sendBtn" class="send-btn">发送</button>
           </form>
         </div>
       </section>
 
-      <!-- View 2: Knowledge Base & Review -->
+      <!-- View 2: Confirmed Reusable Personal Knowledge -->
       <section id="view-knowledge" class="view">
         <div class="view-header">
           <div>
-            <h2>知识库与每日回顾</h2>
-            <p class="sub">所有日报、确认过的停点笔记与沉淀出的 Skills 均以本地 Markdown 保存，可随时查看。</p>
+            <h2>个人知识（长期可复用）</h2>
+            <p class="sub">只保留你确认过、以后还能用的判断方法或排错步骤，并附可核对来源。一轮结束也可以不新增知识。</p>
           </div>
-          <button id="curateBtn" class="btn">整理今日记忆</button>
+          <button id="newKnowledgeBtn" class="btn primary">+ 新增知识</button>
         </div>
-
-        <div class="kb-layout">
-          <div class="kb-list" id="kbList"></div>
-          <article class="kb-reader" id="kbReader">
-            <div class="empty-hint">从左侧选择一份日报、主题笔记或 Skill 查看内容。</div>
-          </article>
-        </div>
+        <div id="knowledgeGrid" class="knowledge-grid"></div>
       </section>
 
-      <!-- View 3: Settings & Privacy -->
+      <!-- View 3: Settings, Privacy & R&D Debug Runs -->
       <section id="view-settings" class="view">
         <div class="view-header">
           <div>
-            <h2>设置与隐私</h2>
-            <p class="sub">配置多模态视觉与对话模型，或按时间段彻底清除本地记录与派生记忆。</p>
+            <h2>设置、隐私与研发调试</h2>
+            <p class="sub">配置模型、删除指定时间段的屏幕与调试记录，或核查每次问答选用了哪些截图、材料与提示词版本。</p>
           </div>
         </div>
 
@@ -115,11 +140,11 @@
             <h3>模型配置</h3>
             <form id="settingsForm" class="form-stack">
               <div class="field">
-                <label>视觉模型（看图）</label>
+                <label>视觉模型（画面变化理解）</label>
                 <input id="visionModelInput" type="text" placeholder="qwen3-vl-plus" />
               </div>
               <div class="field">
-                <label>对话与记忆模型</label>
+                <label>对话模型</label>
                 <input id="chatModelInput" type="text" placeholder="qwen-plus" />
               </div>
               <div class="field">
@@ -135,7 +160,7 @@
 
           <div class="setting-card">
             <h3>隐私擦除</h3>
-            <p class="card-desc">一键彻底删除最近一段时间的本地画面记录、SQLite 停点、日报与知识库派生内容，不留残留。</p>
+            <p class="card-desc">删除最近一段时间的本地画面记录、派生内容及对应调试记录，不留残留。</p>
             <div class="redact-row">
               <span>删除最近</span>
               <input id="redactMinutes" type="number" min="1" max="120" value="5" />
@@ -144,10 +169,74 @@
               <span id="redactToast" class="toast"></span>
             </div>
           </div>
+
+          <div class="setting-card">
+            <div class="debug-card-head">
+              <div>
+                <h3>研发调试记录</h3>
+                <p class="card-desc">记录每次问答选了哪些截图及原因、引用的白名单材料、命中的个人知识、提示词版本与输出。</p>
+              </div>
+              <div class="debug-actions">
+                <button id="refreshDebugBtn" class="btn small">刷新</button>
+                <button id="clearDebugBtn" class="btn small danger">清空调试记录</button>
+              </div>
+            </div>
+            <div id="debugRunsList" class="debug-runs-list"></div>
+          </div>
         </div>
       </section>
     </main>
   </div>
+
+  <!-- Original Screenshot Preview Modal -->
+  <div id="frameModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="frameModal"></div>
+    <div class="modal-dialog frame-dialog">
+      <div class="modal-head">
+        <span id="frameModalTitle" class="modal-title">原始画面</span>
+        <button type="button" class="icon-btn" data-close-modal="frameModal">✕</button>
+      </div>
+      <div id="frameModalMeta" class="modal-meta"></div>
+      <div class="frame-img-wrap">
+        <img id="frameModalImg" alt="原始屏幕画面" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Personal Knowledge Editor Modal -->
+  <div id="knowledgeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close-modal="knowledgeModal"></div>
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <span id="knowledgeModalTitle" class="modal-title">保存可复用个人知识</span>
+        <button type="button" class="icon-btn" data-close-modal="knowledgeModal">✕</button>
+      </div>
+      <form id="knowledgeForm" class="form-stack">
+        <input id="kbEditId" type="hidden" />
+        <div class="field">
+          <label>标题（概念或问题）</label>
+          <input id="kbTitleInput" type="text" placeholder="例如：何时用 t 检验而不是 z 检验" required />
+        </div>
+        <div class="field">
+          <label>判断方法 / 验证过的排错步骤</label>
+          <textarea id="kbMethodInput" rows="4" placeholder="写下以后还能直接照着做的判断方法或步骤…" required></textarea>
+        </div>
+        <div class="field">
+          <label>适用条件</label>
+          <input id="kbConditionInput" type="text" placeholder="例如：总体方差未知且样本量较小（n < 30）" />
+        </div>
+        <div class="field">
+          <label>可核对来源（链接、讲义页码或本轮时间）</label>
+          <input id="kbSourceInput" type="text" placeholder="例如：统计课第3章讲义 p.12 或当前会话" />
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">保存知识</button>
+          <button type="button" class="btn" data-close-modal="knowledgeModal">取消</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script src="workspace.js"></script>
 </body>
 </html>

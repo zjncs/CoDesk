@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld("codeskElectron", {
   getBackendToken: () => ipcRenderer.invoke("codesk:backend-token"),
   getBackendUrl: () => ipcRenderer.invoke("codesk:backend-url"),
   openLibrary: () => ipcRenderer.invoke("codesk:open-library"),
+  openMaterialLink: (url) => ipcRenderer.invoke("codesk:open-material-link", url),
   getCaptureStatus: () => ipcRenderer.invoke("codesk:capture-status"),
   openScreenSettings: () => ipcRenderer.invoke("codesk:screen-settings"),
   onCaptureStatus: (callback) => ipcRenderer.on("codesk:capture-status", (_, status) => callback(status)),

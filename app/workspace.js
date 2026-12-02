@@ -2,11 +2,19 @@ const el = (id) => document.getElementById(id);
 
 let baseUrl = "http://127.0.0.1:8895";
 let authToken = "";
-let curState = { session_status: "idle", active_sec: 0, capsules: [], chat_history: [], traces: [] };
+let curState = {
+  session_status: "idle",
+  active_sec: 0,
+  chat_history: [],
+  experiment_condition: "goal_and_materials",
+  materials: { goal_title: "", whitelisted: [], candidates: [], dismissed: [] },
+  personal_knowledge_count: 0,
+};
 let syncedActiveSec = 0;
 let syncedAtMs = Date.now();
-let kbFiles = [];
-let selectedKbPath = "";
+let timelineItems = [];
+let knowledgeItems = [];
+let debugRuns = [];
 let sending = false;
 
 function apiFetch(path, opts = {}) {
@@ -19,7 +27,8 @@ function esc(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function fmtMMSS(sec) {
@@ -37,70 +46,419 @@ function updateLiveTimer() {
 }
 setInterval(updateLiveTimer, 500);
 
+// -- Modal helpers --
+function openModal(id) {
+  el(id).classList.remove("hidden");
+}
+function closeModal(id) {
+  el(id).classList.add("hidden");
+}
+document.addEventListener("click", (e) => {
+  const closeId = e.target.getAttribute("data-close-modal");
+  if (closeId) closeModal(closeId);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    closeModal("frameModal");
+    closeModal("knowledgeModal");
+  }
+});
+
+// -- Goal Materials Whitelist & Candidates --
+function renderMaterials(matData) {
+  const data = matData || { goal_title: "", whitelisted: [], candidates: [] };
+  const whitelisted = Array.isArray(data.whitelisted) ? data.whitelisted : [];
+  const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+
+  el("materialCount").textContent = String(whitelisted.length);
+  const list = el("materialList");
+  if (!whitelisted.length) {
+    list.innerHTML = `<li class="material-empty">还没有添加本轮材料，可粘贴网页链接或接受下方候选。</li>`;
+  } else {
+    list.innerHTML = whitelisted
+      .map((m) => {
+        const icon = m.kind === "url" ? "🔗" : m.kind === "snapshot" ? "🖼" : "🖥";
+        const actionType = m.url ? "open-url" : m.has_screenshot ? "open-mat-shot" : "";
+        const titleTip = m.url || m.window_title || m.app_name || m.label;
+        return `
+          <li class="material-row">
+            <button type="button" class="material-link" data-mat-action="${actionType}" data-url="${esc(m.url)}" data-mat-id="${esc(m.material_id)}" title="${esc(titleTip)}">
+              <span>${icon}</span><span class="mat-text">${esc(m.label)}</span>
+            </button>
+            <button type="button" class="mat-del" data-mat-delete="${esc(m.material_id)}" title="移出白名单">×</button>
+          </li>`;
+      })
+      .join("");
+  }
+
+  const candWrap = el("candidateWrap");
+  const candList = el("candidateList");
+  if (!candidates.length) {
+    candWrap.classList.add("hidden");
+    candList.innerHTML = "";
+  } else {
+    candWrap.classList.remove("hidden");
+    candList.innerHTML = candidates
+      .slice(-4)
+      .map(
+        (c) => `
+        <li class="candidate-row">
+          <div class="cand-name" title="${esc(c.window_title || c.app_name)}">${esc(c.label)}</div>
+          <div class="cand-actions">
+            <button type="button" class="btn xs primary" data-cand-accept="${esc(c.material_id)}">+ 加入</button>
+            <button type="button" class="btn xs" data-cand-dismiss="${esc(c.material_id)}">忽略</button>
+          </div>
+        </li>`
+      )
+      .join("");
+  }
+}
+
+async function refreshMaterials() {
+  const data = await apiFetch("/api/materials").then((r) => r.json()).catch(() => null);
+  if (data) {
+    curState.materials = data;
+    renderMaterials(data);
+  }
+}
+
+el("materialForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const rawUrl = el("materialUrl").value.trim();
+  const title = el("materialTitle").value.trim();
+  const fb = el("materialFeedback");
+  fb.textContent = "";
+  if (!rawUrl) return;
+  const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  try {
+    const parsed = new URL(normalized);
+    if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("invalid");
+    const res = await apiFetch("/api/materials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "url",
+        url: parsed.href,
+        label: title || parsed.hostname,
+        status: "whitelisted",
+      }),
+    });
+    if (!res.ok) throw new Error("save_failed");
+    const data = await res.json();
+    el("materialForm").reset();
+    renderMaterials(data.materials);
+    fb.textContent = "已加入本轮材料范围";
+    setTimeout(() => { fb.textContent = ""; }, 2000);
+  } catch (_) {
+    fb.textContent = "请输入有效网页链接（如 https://...）";
+  }
+};
+
+el("materialList").addEventListener("click", async (e) => {
+  const delId = e.target.getAttribute("data-mat-delete");
+  if (delId) {
+    const res = await apiFetch(`/api/materials/${encodeURIComponent(delId)}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "delete" }),
+    }).then((r) => r.json()).catch(() => null);
+    if (res?.materials) renderMaterials(res.materials);
+    return;
+  }
+  const btn = e.target.closest(".material-link");
+  if (!btn) return;
+  const action = btn.getAttribute("data-mat-action");
+  if (action === "open-url") {
+    const url = btn.getAttribute("data-url");
+    if (url) {
+      window.codeskElectron?.openMaterialLink?.(url).catch(() => {
+        el("materialFeedback").textContent = "无法打开该网页链接。";
+      });
+    }
+  } else if (action === "open-mat-shot") {
+    const mid = btn.getAttribute("data-mat-id");
+    const snap = await apiFetch(`/api/materials/${encodeURIComponent(mid)}/screenshot`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (snap?.image_b64) {
+      showFrameModal(snap.label || "材料快照", `${snap.app_name || ""} ${snap.window_title || ""}`.trim(), snap.image_b64);
+    }
+  }
+});
+
+el("candidateList").addEventListener("click", async (e) => {
+  const acceptId = e.target.getAttribute("data-cand-accept");
+  const dismissId = e.target.getAttribute("data-cand-dismiss");
+  const targetId = acceptId || dismissId;
+  if (!targetId) return;
+  const res = await apiFetch(`/api/materials/${encodeURIComponent(targetId)}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: acceptId ? "accept" : "dismiss" }),
+  }).then((r) => r.json()).catch(() => null);
+  if (res?.materials) renderMaterials(res.materials);
+});
+
+// -- Original Screenshot Modal --
+function showFrameModal(title, meta, b64) {
+  el("frameModalTitle").textContent = title || "原始画面";
+  el("frameModalMeta").textContent = meta || "";
+  el("frameModalImg").src = b64.startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}`;
+  openModal("frameModal");
+}
+
+// -- Chronological Timeline --
+function renderTimeline() {
+  const box = el("timelineList");
+  el("timelineCount").textContent = String(timelineItems.length);
+  if (!timelineItems.length) {
+    box.innerHTML = `<div class="empty-hint">开启陪伴后，这里只记录画面上可核对的关键变化，每条都能点回原画面；静止画面不做思维推断。</div>`;
+    return;
+  }
+  box.innerHTML = timelineItems
+    .slice()
+    .reverse()
+    .map(
+      (item) => `
+      <div class="tl-item ${item.is_static ? "static" : ""}">
+        <span class="tl-clock">${esc(item.clock)}</span>
+        <div class="tl-main">
+          <div class="tl-app">${esc(item.app_hint || "屏幕")}${item.window_title ? ` · ${esc(item.window_title.slice(0, 48))}` : ""}</div>
+          <div class="tl-summary">${esc(item.summary)}</div>
+        </div>
+        ${item.has_screenshot ? `<button type="button" class="btn xs" data-open-frame="${esc(item.event_id)}">看原画面</button>` : ""}
+      </div>`
+    )
+    .join("");
+}
+
+async function refreshTimeline() {
+  const data = await apiFetch("/api/timeline?limit=25").then((r) => r.json()).catch(() => null);
+  if (data && Array.isArray(data.items)) {
+    timelineItems = data.items;
+    renderTimeline();
+  }
+}
+
+el("timelineList").addEventListener("click", async (e) => {
+  const evId = e.target.getAttribute("data-open-frame");
+  if (!evId) return;
+  const snap = await apiFetch(`/api/timeline/${encodeURIComponent(evId)}/screenshot`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (snap?.image_b64) {
+    showFrameModal(
+      `${snap.clock || ""} · ${snap.app_hint || "屏幕画面"}`,
+      snap.summary || snap.window_title || "",
+      snap.image_b64
+    );
+  }
+});
+
+// -- Grounded Chat Stream --
 function renderStream() {
   const box = el("chatStream");
-  const items = [];
-
-  // 1. Show latest proactive VLM observations (concise, max 2 recent) if active
-  const vlmTraces = (curState.traces || [])
-    .filter((t) => (t.title || "").includes("L2 视觉模型看图") && t.payload && t.payload.visual_summary)
-    .slice(-2);
-
-  // 2. Show active stop-point capsules inline as confirmable companion cards
-  const caps = (curState.capsules || []).slice(0, 4);
-
-  // 3. Show conversation messages
   const chats = curState.chat_history || [];
-
-  if (!chats.length && !caps.length && !vlmTraces.length) {
+  if (!chats.length) {
     box.innerHTML = `
       <div class="msg assistant">
-        <div class="msg-meta">🐾 CoDesk · 主动陪伴</div>
-        你好！写下今天想推进的目标后点左下角「开始陪伴」，我会在后台安静跟着你的节奏；随时可以直接在下面问我，我会自动带上你刚才的画面和知识库上下文。
+        <div class="msg-meta">🐾 CoDesk · 桌面陪伴</div>
+        设定本轮目标并加入用得到的材料后，点击左下角「开始陪伴」。卡住时直接提问，我会优先围绕你的目标与白名单材料给出能接着做的下一步。
       </div>`;
     return;
   }
-
-  for (const t of vlmTraces) {
-    items.push(`
-      <div class="msg assistant">
-        <div class="msg-meta">👁 画面理解 · ${esc(t.payload.app_hint || "")} · ${esc(t.clock || "")}</div>
-        ${esc(t.payload.visual_summary)}
-      </div>`);
-  }
-
-  for (const c of caps) {
-    const cid = c.id || c.capsule_id;
-    const confirmed = c.status === "confirmed" || c.status === "edited";
-    items.push(`
-      <div class="stop-card">
-        <div class="stop-head">
-          <span class="stop-title">${esc(c.title || "工作停点")}</span>
-          <span class="status-pill ${confirmed ? "confirmed" : ""}">${confirmed ? "已记入知识库" : "待确认停点"}</span>
-        </div>
-        <div class="stop-body">${esc(c.confirmed_stop_point || c.inferred_draft || "")}</div>
-        ${c.next_step ? `<div class="stop-next">下一步：${esc(c.next_step)}</div>` : ""}
-        <div class="stop-actions">
-          ${!confirmed ? `<button class="btn small primary" data-confirm="${esc(cid)}">✓ 记入知识库</button>` : ""}
-          <button class="btn small danger" data-drop="${esc(cid)}">✕ 删去</button>
-        </div>
-      </div>`);
-  }
-
-  for (const m of chats) {
-    const isUser = m.role === "user";
-    items.push(`
-      <div class="msg ${isUser ? "user" : "assistant"}">
-        ${!isUser ? `<div class="msg-meta">🐾 CoDesk</div>` : ""}
-        ${esc(m.text || m.content || "")}
-      </div>`);
-  }
-
-  box.innerHTML = items.join("");
+  box.innerHTML = chats
+    .map((m, idx) => {
+      const isUser = m.role === "user";
+      const condLabel = m.experiment_condition === "screen_only" ? "仅看屏对照" : "目标+材料";
+      return `
+        <div class="msg ${isUser ? "user" : "assistant"}">
+          ${!isUser ? `<div class="msg-meta">🐾 CoDesk <span class="cond-pill">${condLabel}</span></div>` : ""}
+          <div class="msg-text">${esc(m.text || m.content || "")}</div>
+          ${!isUser ? `<div class="msg-actions"><button type="button" class="btn xs" data-save-kb="${idx}">存为个人知识</button></div>` : ""}
+        </div>`;
+    })
+    .join("");
   const sc = el("streamScroll");
   sc.scrollTop = sc.scrollHeight;
 }
 
+el("chatStream").addEventListener("click", (e) => {
+  const idxStr = e.target.getAttribute("data-save-kb");
+  if (idxStr === null) return;
+  const idx = Number(idxStr);
+  const msg = (curState.chat_history || [])[idx];
+  if (!msg) return;
+  const prevUser = idx > 0 ? (curState.chat_history || [])[idx - 1] : null;
+  openKnowledgeModal({
+    item_id: "",
+    title: prevUser && prevUser.role === "user" ? (prevUser.text || "").slice(0, 48) : (curState.daily_goal || "可复用方法"),
+    method_text: msg.text || msg.content || "",
+    condition_text: "",
+    source_ref: curState.daily_goal ? `目标「${curState.daily_goal}」当前对话` : "当前会话",
+  });
+});
+
+// -- Personal Knowledge CRUD --
+function openKnowledgeModal(item = null) {
+  el("knowledgeModalTitle").textContent = item?.item_id ? "编辑个人知识" : "保存可复用个人知识";
+  el("kbEditId").value = item?.item_id || "";
+  el("kbTitleInput").value = item?.title || "";
+  el("kbMethodInput").value = item?.method_text || "";
+  el("kbConditionInput").value = item?.condition_text || "";
+  el("kbSourceInput").value = item?.source_ref || "";
+  openModal("knowledgeModal");
+}
+
+function renderKnowledge() {
+  const grid = el("knowledgeGrid");
+  el("kbCountBadge").textContent = knowledgeItems.length ? String(knowledgeItems.length) : "";
+  if (!knowledgeItems.length) {
+    grid.innerHTML = `<div class="empty-card">还没有保存长期个人知识。只有确认以后还能复用的判断方法或排错步骤才值得记下来，一轮结束也可以不新增。</div>`;
+    return;
+  }
+  grid.innerHTML = knowledgeItems
+    .map(
+      (k) => `
+      <article class="kb-card">
+        <div class="kb-card-head">
+          <h3>${esc(k.title)}</h3>
+          <div class="kb-card-actions">
+            <button type="button" class="btn xs" data-kb-edit="${esc(k.item_id)}">编辑</button>
+            <button type="button" class="btn xs danger" data-kb-del="${esc(k.item_id)}">删除</button>
+          </div>
+        </div>
+        <div class="kb-method">${esc(k.method_text)}</div>
+        <div class="kb-meta-row">
+          ${k.condition_text ? `<span><strong>适用条件：</strong>${esc(k.condition_text)}</span>` : ""}
+          ${k.source_ref ? `<span><strong>来源：</strong>${esc(k.source_ref)}</span>` : ""}
+          ${k.goal_title ? `<span><strong>目标：</strong>${esc(k.goal_title)}</span>` : ""}
+        </div>
+      </article>`
+    )
+    .join("");
+}
+
+async function refreshKnowledge() {
+  const data = await apiFetch("/api/knowledge").then((r) => r.json()).catch(() => null);
+  if (data && Array.isArray(data.items)) {
+    knowledgeItems = data.items;
+    renderKnowledge();
+  }
+}
+
+el("newKnowledgeBtn").onclick = () => openKnowledgeModal(null);
+
+el("knowledgeForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const editId = el("kbEditId").value.trim();
+  const payload = {
+    title: el("kbTitleInput").value.trim(),
+    method_text: el("kbMethodInput").value.trim(),
+    condition_text: el("kbConditionInput").value.trim(),
+    source_ref: el("kbSourceInput").value.trim(),
+  };
+  if (!payload.title || !payload.method_text) return;
+  const endpoint = editId ? `/api/knowledge/${encodeURIComponent(editId)}` : "/api/knowledge";
+  const method = editId ? "PUT" : "POST";
+  const res = await apiFetch(endpoint, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (res?.items) {
+    knowledgeItems = res.items;
+    renderKnowledge();
+    closeModal("knowledgeModal");
+  }
+};
+
+el("knowledgeGrid").addEventListener("click", async (e) => {
+  const editId = e.target.getAttribute("data-kb-edit");
+  if (editId) {
+    const found = knowledgeItems.find((x) => x.item_id === editId);
+    if (found) openKnowledgeModal(found);
+    return;
+  }
+  const delId = e.target.getAttribute("data-kb-del");
+  if (delId) {
+    const res = await apiFetch(`/api/knowledge/${encodeURIComponent(delId)}`, { method: "DELETE" })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    if (res?.items) {
+      knowledgeItems = res.items;
+      renderKnowledge();
+    }
+  }
+});
+
+// -- R&D Debug Runs --
+function renderDebugRuns() {
+  const box = el("debugRunsList");
+  if (!debugRuns.length) {
+    box.innerHTML = `<div class="empty-hint">暂无调试记录。发起一次对话后，这里会记录选中的截图原因、使用的白名单材料、提示词版本与模型输出。</div>`;
+    return;
+  }
+  box.innerHTML = debugRuns
+    .map((r) => {
+      const p = r.payload || {};
+      const frames = Array.isArray(p.selected_frames) ? p.selected_frames : [];
+      const mats = Array.isArray(p.used_materials) ? p.used_materials : [];
+      const kbs = Array.isArray(p.used_knowledge) ? p.used_knowledge : [];
+      return `
+        <details class="debug-run">
+          <summary>
+            <span class="dbg-clock">${esc(r.clock)}</span>
+            <span class="cond-pill">${r.experiment_condition === "screen_only" ? "仅看屏对照" : "目标+材料"}</span>
+            <span class="dbg-ver">${esc(r.prompt_version)}</span>
+            <span class="dbg-q">${esc((r.user_question || "").slice(0, 60))}</span>
+          </summary>
+          <div class="dbg-body">
+            <div><strong>选用画面 (${frames.length})：</strong>${frames.map((f) => `${esc(f.clock || "")} ${esc(f.app || "")} [${esc(f.reason || "")}, Δ=${f.diff_score ?? 0}]`).join("；") || "无"}</div>
+            <div><strong>参考材料 (${mats.length})：</strong>${mats.map((m) => esc(m.label || m.url)).join("、") || "无"}</div>
+            <div><strong>命中个人知识 (${kbs.length})：</strong>${kbs.map((k) => esc(k.title)).join("、") || "无"}</div>
+            <div><strong>模型输出：</strong>${esc(r.model_output || "")}</div>
+          </div>
+        </details>`;
+    })
+    .join("");
+}
+
+async function refreshDebugRuns() {
+  const data = await apiFetch("/api/debug/runs?limit=30").then((r) => r.json()).catch(() => null);
+  if (data && Array.isArray(data.items)) {
+    debugRuns = data.items;
+    renderDebugRuns();
+  }
+}
+
+el("refreshDebugBtn").onclick = () => refreshDebugRuns();
+el("clearDebugBtn").onclick = async () => {
+  await apiFetch("/api/debug/runs", { method: "DELETE" });
+  debugRuns = [];
+  renderDebugRuns();
+};
+
+// -- A/B Experiment Condition Switch --
+function renderCondition(cond) {
+  const resolved = cond === "screen_only" ? "screen_only" : "goal_and_materials";
+  document.querySelectorAll("#conditionToggle .ab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.cond === resolved);
+  });
+}
+
+el("conditionToggle").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".ab-btn");
+  if (!btn) return;
+  const cond = btn.dataset.cond;
+  const res = await apiFetch("/api/experiment/condition", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ condition: cond }),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (res?.experiment_condition) {
+    curState.experiment_condition = res.experiment_condition;
+    renderCondition(res.experiment_condition);
+  }
+});
+
+// -- Apply Hub State --
 function applyState(st) {
   if (!st) return;
   curState = st;
@@ -117,7 +475,7 @@ function applyState(st) {
   el("liveText").textContent = status === "active" ? "陪伴中" : paused ? "已暂停" : "待机";
 
   const btn = el("sessionBtn");
-  btn.textContent = running ? "结束并沉淀" : "开始陪伴";
+  btn.textContent = running ? "结束本轮" : "开始陪伴";
   btn.className = running ? "btn danger full" : "btn primary full";
 
   const pBtn = el("pauseBtn");
@@ -128,83 +486,18 @@ function applyState(st) {
   if (goalStr && document.activeElement !== el("goalInput") && !el("goalInput").value) {
     el("goalInput").value = goalStr;
   }
-  renderStream();
-}
-
-async function refreshResumption() {
-  const r = await apiFetch("/api/resumption").then((x) => x.json()).catch(() => null);
-  const card = el("proactiveCard");
-  if (!r || !r.has_resumption || (!r.stop_point && !r.next_step)) {
-    card.classList.add("hidden");
-    return;
+  renderCondition(st.experiment_condition || "goal_and_materials");
+  if (st.materials) renderMaterials(st.materials);
+  if (typeof st.personal_knowledge_count === "number") {
+    el("kbCountBadge").textContent = st.personal_knowledge_count ? String(st.personal_knowledge_count) : "";
   }
-  const lines = [];
-  if (r.goal) lines.push(`<strong>项目目标：</strong>${esc(r.goal)}`);
-  if (r.stop_point) lines.push(`<strong>上次停在：</strong>${esc(r.stop_point)}`);
-  if (r.next_step) lines.push(`<strong>建议下一步：</strong>${esc(r.next_step)}`);
-  el("proactiveBody").innerHTML = lines.join("<br/>");
-  card.classList.remove("hidden");
+  renderStream();
 }
 
 async function refreshPermissionBanner() {
   const nativePerm = await (window.codeskElectron?.getScreenPermission?.().catch(() => null) || Promise.resolve(null));
   const granted = nativePerm ? Boolean(nativePerm.granted) : true;
   el("permAlert").classList.toggle("hidden", granted);
-}
-
-async function refreshKnowledgeBase() {
-  const [mem, daily] = await Promise.all([
-    apiFetch("/api/memory/files").then((r) => r.json()).catch(() => ({ files: [] })),
-    apiFetch("/api/daily-report").then((r) => r.json()).catch(() => null),
-  ]);
-  const files = Array.isArray(mem.files) ? mem.files : [];
-  kbFiles = [];
-  if (daily && daily.markdown) {
-    kbFiles.push({
-      path: "__today_daily__",
-      label: `今日回顾 (${daily.date_str || "今天"})`,
-      tag: "每日回顾",
-      content: daily.markdown,
-    });
-  }
-  for (const f of files) {
-    const p = String(f.path || "");
-    const tag = p.startsWith("skills/")
-      ? "Skill 技能"
-      : p.startsWith("daily/")
-        ? "历史日报"
-        : p.startsWith("stop_points/")
-          ? "工作停点"
-          : "主题笔记";
-    kbFiles.push({
-      path: p,
-      label: p.replace(/^.*\//, "").replace(/\.md$/i, ""),
-      tag,
-      content: f.content || f.preview || "",
-    });
-  }
-
-  const listEl = el("kbList");
-  if (!kbFiles.length) {
-    listEl.innerHTML = `<div class="empty-hint">暂无记忆文件</div>`;
-    el("kbReader").innerHTML = `<div class="empty-hint">确认停点或点击「整理今日记忆」后，这里会自动生成可阅读的 Markdown 知识库与 Skills。</div>`;
-    return;
-  }
-
-  if (!selectedKbPath || !kbFiles.some((x) => x.path === selectedKbPath)) {
-    selectedKbPath = kbFiles[0].path;
-  }
-  listEl.innerHTML = kbFiles
-    .map(
-      (f) => `
-      <button class="kb-item ${f.path === selectedKbPath ? "active" : ""}" data-kb="${esc(f.path)}">
-        <span class="kb-item-title">${esc(f.label)}</span>
-        <span class="kb-item-tag">${esc(f.tag)}</span>
-      </button>`
-    )
-    .join("");
-  const current = kbFiles.find((x) => x.path === selectedKbPath) || kbFiles[0];
-  el("kbReader").textContent = current.content || "（空文件）";
 }
 
 async function refreshSettings() {
@@ -227,10 +520,11 @@ async function sendChat(text) {
     await apiFetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: clean }),
+      body: JSON.stringify({ text: clean, condition: curState.experiment_condition }),
     });
     const st = await apiFetch("/api/state").then((r) => r.json());
     applyState(st);
+    refreshTimeline();
   } finally {
     sending = false;
     el("sendBtn").disabled = false;
@@ -246,21 +540,22 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.add("active");
     const target = btn.dataset.view;
     el(`view-${target}`).classList.add("active");
-    if (target === "knowledge") refreshKnowledgeBase();
-    if (target === "settings") refreshSettings();
+    if (target === "knowledge") refreshKnowledge();
+    if (target === "settings") {
+      refreshSettings();
+      refreshDebugRuns();
+    }
   };
 });
 
-el("dismissResumption").onclick = () => el("proactiveCard").classList.add("hidden");
 el("openPermBtn").onclick = () => window.codeskElectron?.openScreenSettings?.();
 
 el("sessionBtn").onclick = async () => {
   const status = curState.session_status || "idle";
   if (status === "active" || status === "paused") {
     await apiFetch("/api/session/end", { method: "POST" });
-    await refreshResumption();
   } else {
-    const goal = el("goalInput").value.trim() || "自由桌面陪伴";
+    const goal = el("goalInput").value.trim() || "本轮工作";
     await apiFetch("/api/session/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -269,6 +564,7 @@ el("sessionBtn").onclick = async () => {
   }
   const st = await apiFetch("/api/state").then((r) => r.json());
   applyState(st);
+  refreshTimeline();
 };
 
 el("pauseBtn").onclick = async () => {
@@ -282,12 +578,14 @@ el("goalForm").onsubmit = async (e) => {
   e.preventDefault();
   const title = el("goalInput").value.trim();
   if (!title) return;
-  await apiFetch("/api/goal", {
+  const response = await apiFetch("/api/goal", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title, target_minutes: 60 }),
   });
-  refreshResumption();
+  if (!response.ok) return;
+  applyState(await apiFetch("/api/state").then((r) => r.json()));
+  refreshMaterials();
 };
 
 el("chatForm").onsubmit = (e) => {
@@ -300,46 +598,10 @@ el("chatInput").addEventListener("keydown", (e) => {
     sendChat(el("chatInput").value);
   }
 });
-
 el("quickPrompts").addEventListener("click", (e) => {
   const prompt = e.target.getAttribute("data-prompt");
   if (prompt) sendChat(prompt);
 });
-
-el("chatStream").addEventListener("click", async (e) => {
-  const cidConfirm = e.target.getAttribute("data-confirm");
-  const cidDrop = e.target.getAttribute("data-drop");
-  if (cidConfirm) {
-    await apiFetch(`/api/capsule/${encodeURIComponent(cidConfirm)}/confirm`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "confirm", keep: true }),
-    });
-  } else if (cidDrop) {
-    await apiFetch(`/api/capsule/${encodeURIComponent(cidDrop)}/confirm`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "delete", keep: false }),
-    });
-  } else {
-    return;
-  }
-  const st = await apiFetch("/api/state").then((r) => r.json());
-  applyState(st);
-  refreshResumption();
-});
-
-el("kbList").addEventListener("click", (e) => {
-  const btn = e.target.closest(".kb-item");
-  if (!btn) return;
-  selectedKbPath = btn.getAttribute("data-kb") || "";
-  refreshKnowledgeBase();
-});
-
-el("curateBtn").onclick = async () => {
-  await apiFetch("/api/curate", { method: "POST" });
-  refreshKnowledgeBase();
-};
 
 el("settingsForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -374,7 +636,8 @@ el("redactBtn").onclick = async () => {
   setTimeout(() => { el("redactToast").textContent = ""; }, 3000);
   const st = await apiFetch("/api/state").then((r) => r.json());
   applyState(st);
-  refreshResumption();
+  refreshTimeline();
+  refreshDebugRuns();
 };
 
 async function init() {
@@ -382,7 +645,8 @@ async function init() {
   authToken = (await window.codeskElectron?.getBackendToken?.()) || "";
   const st = await apiFetch("/api/state").then((r) => r.json()).catch(() => null);
   if (st) applyState(st);
-  refreshResumption();
+  refreshTimeline();
+  refreshKnowledge();
   refreshPermissionBanner();
 
   const wsUrl = baseUrl.replace(/^http/, "ws") + `/ws/live?token=${encodeURIComponent(authToken)}`;
@@ -392,14 +656,22 @@ async function init() {
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type === "state") applyState(msg.data);
-        else if (msg.type === "trace" || msg.type === "capsule" || msg.type === "chat") {
-          apiFetch("/api/state").then((r) => r.json()).then(applyState).catch(() => {});
+        else if (msg.type === "materials") renderMaterials(msg.data);
+        else if (msg.type === "material_candidate") refreshMaterials();
+        else if (msg.type === "knowledge" && msg.data?.items) {
+          knowledgeItems = msg.data.items;
+          renderKnowledge();
+        } else if (msg.type === "trace" || msg.type === "pet_state" || msg.type === "chat") {
+          refreshTimeline();
         }
       } catch (_) {}
     };
     ws.onclose = () => setTimeout(openWS, 2000);
   }
   openWS();
+  setInterval(() => {
+    if (curState.session_status === "active") refreshTimeline();
+  }, 5000);
 }
 
 init();

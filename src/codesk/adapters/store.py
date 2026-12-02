@@ -113,6 +113,44 @@ class CoDeskStore:
                     duration_ms REAL NOT NULL DEFAULT 0.0,
                     payload_json TEXT NOT NULL DEFAULT '{}'
                 );
+
+                CREATE TABLE IF NOT EXISTS goal_materials (
+                    material_id TEXT PRIMARY KEY,
+                    goal_key TEXT NOT NULL,
+                    goal_title TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    url TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL DEFAULT '',
+                    window_title TEXT NOT NULL DEFAULT '',
+                    screenshot_b64 TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'whitelisted',
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS personal_knowledge (
+                    item_id TEXT PRIMARY KEY,
+                    goal_title TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    method_text TEXT NOT NULL,
+                    condition_text TEXT NOT NULL DEFAULT '',
+                    source_ref TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS debug_runs (
+                    run_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    ts REAL NOT NULL,
+                    clock TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    experiment_condition TEXT NOT NULL DEFAULT 'goal_and_materials',
+                    prompt_version TEXT NOT NULL DEFAULT 'v2.0-whitelist',
+                    user_question TEXT NOT NULL DEFAULT '',
+                    model_output TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}'
+                );
                 """
             )
             self._conn.commit()
@@ -565,3 +603,265 @@ class CoDeskStore:
                 }
                 for r in rows
             ]
+
+    # -- Goal Materials (Whitelist + Candidates) --
+
+    def save_material(
+        self,
+        *,
+        material_id: str,
+        goal_title: str,
+        kind: str,
+        label: str,
+        url: str = "",
+        app_name: str = "",
+        window_title: str = "",
+        screenshot_b64: str = "",
+        status: str = "whitelisted",
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        g_clean = (goal_title or "默认目标").strip()
+        g_key = g_clean.lower()
+        ts = created_at if created_at is not None else time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO goal_materials
+                    (material_id, goal_key, goal_title, kind, label, url, app_name, window_title, screenshot_b64, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(material_id) DO UPDATE SET
+                    goal_key=excluded.goal_key,
+                    goal_title=excluded.goal_title,
+                    kind=excluded.kind,
+                    label=excluded.label,
+                    url=excluded.url,
+                    app_name=excluded.app_name,
+                    window_title=excluded.window_title,
+                    screenshot_b64=CASE WHEN excluded.screenshot_b64 != '' THEN excluded.screenshot_b64 ELSE goal_materials.screenshot_b64 END,
+                    status=excluded.status
+                """,
+                (
+                    material_id,
+                    g_key,
+                    g_clean,
+                    kind,
+                    label.strip(),
+                    url.strip(),
+                    app_name.strip(),
+                    window_title.strip(),
+                    screenshot_b64,
+                    status,
+                    ts,
+                ),
+            )
+            self._conn.commit()
+        return self.get_material(material_id) or {}
+
+    def get_material(self, material_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM goal_materials WHERE material_id = ?", (material_id,)
+            ).fetchone()
+            if r is None:
+                return None
+            return {
+                "material_id": r["material_id"],
+                "goal_title": r["goal_title"],
+                "kind": r["kind"],
+                "label": r["label"],
+                "url": r["url"],
+                "app_name": r["app_name"],
+                "window_title": r["window_title"],
+                "has_screenshot": bool(r["screenshot_b64"]),
+                "screenshot_b64": r["screenshot_b64"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+            }
+
+    def list_materials(
+        self, goal_title: str | None = None, *, include_screenshot: bool = False
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if goal_title is not None and goal_title.strip():
+                rows = self._conn.execute(
+                    "SELECT * FROM goal_materials WHERE goal_key = ? ORDER BY created_at ASC",
+                    (goal_title.strip().lower(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM goal_materials ORDER BY created_at DESC"
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item: dict[str, Any] = {
+                    "material_id": r["material_id"],
+                    "goal_title": r["goal_title"],
+                    "kind": r["kind"],
+                    "label": r["label"],
+                    "url": r["url"],
+                    "app_name": r["app_name"],
+                    "window_title": r["window_title"],
+                    "has_screenshot": bool(r["screenshot_b64"]),
+                    "status": r["status"],
+                    "created_at": r["created_at"],
+                }
+                if include_screenshot:
+                    item["screenshot_b64"] = r["screenshot_b64"]
+                out.append(item)
+            return out
+
+    def update_material_status(self, material_id: str, status: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE goal_materials SET status = ? WHERE material_id = ?",
+                (status, material_id),
+            )
+            self._conn.commit()
+            if cur.rowcount <= 0:
+                return None
+        return self.get_material(material_id)
+
+    def delete_material(self, material_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM goal_materials WHERE material_id = ?", (material_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # -- Reusable Personal Knowledge (Confirmed, Source-Anchored) --
+
+    def save_personal_knowledge(
+        self,
+        *,
+        item_id: str,
+        title: str,
+        method_text: str,
+        condition_text: str = "",
+        source_ref: str = "",
+        goal_title: str = "",
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        ts = created_at if created_at is not None else now
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO personal_knowledge
+                    (item_id, goal_title, title, method_text, condition_text, source_ref, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    goal_title=excluded.goal_title,
+                    title=excluded.title,
+                    method_text=excluded.method_text,
+                    condition_text=excluded.condition_text,
+                    source_ref=excluded.source_ref,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    item_id,
+                    goal_title.strip(),
+                    title.strip(),
+                    method_text.strip(),
+                    condition_text.strip(),
+                    source_ref.strip(),
+                    ts,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return self.get_personal_knowledge(item_id) or {}
+
+    def get_personal_knowledge(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM personal_knowledge WHERE item_id = ?", (item_id,)
+            ).fetchone()
+            if r is None:
+                return None
+            return dict(r)
+
+    def list_personal_knowledge(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM personal_knowledge ORDER BY updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_personal_knowledge(self, item_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM personal_knowledge WHERE item_id = ?", (item_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # -- R&D Debug Audit Runs --
+
+    def save_debug_run(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        ts: float,
+        clock: str,
+        kind: str,
+        experiment_condition: str,
+        prompt_version: str,
+        user_question: str,
+        model_output: str,
+        payload: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO debug_runs
+                    (run_id, session_id, ts, clock, kind, experiment_condition, prompt_version, user_question, model_output, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    session_id,
+                    ts,
+                    clock,
+                    kind,
+                    experiment_condition,
+                    prompt_version,
+                    user_question,
+                    model_output,
+                    json.dumps(payload, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
+
+    def list_debug_runs(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM debug_runs ORDER BY ts DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "session_id": r["session_id"],
+                    "ts": r["ts"],
+                    "clock": r["clock"],
+                    "kind": r["kind"],
+                    "experiment_condition": r["experiment_condition"],
+                    "prompt_version": r["prompt_version"],
+                    "user_question": r["user_question"],
+                    "model_output": r["model_output"],
+                    "payload": json.loads(r["payload_json"] or "{}"),
+                }
+                for r in rows
+            ]
+
+    def clear_debug_runs(self, session_id: str | None = None) -> int:
+        with self._lock:
+            if session_id:
+                cur = self._conn.execute(
+                    "DELETE FROM debug_runs WHERE session_id = ?", (session_id,)
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM debug_runs")
+            self._conn.commit()
+            return cur.rowcount
