@@ -70,31 +70,151 @@ class FrameIngestRequest(BaseModel):
 
 
 _DEBUG_HTML = """<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"/><title>CoDesk Developer Debug Trace</title>
+<html lang="zh-CN"><head><meta charset="UTF-8"/><title>CoDesk 实时观察与交互面板</title>
 <style>
-body{margin:0;padding:18px;background:#090c12;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-h1{font-size:15px;margin:0 0 12px;color:#7dd3fc}
-.bar{display:flex;gap:10px;margin-bottom:14px;color:#94a3b8}
-.row{padding:8px 10px;border-left:3px solid #38bdf8;background:#111622;margin-bottom:6px;border-radius:6px}
-.meta{color:#94a3b8;font-size:11px;margin-bottom:4px}
-pre{margin:6px 0 0;padding:8px;background:#06080d;border-radius:6px;overflow:auto;max-height:180px;color:#cbd5e1}
+:root{--bg:#f8fafc;--card:#ffffff;--ink:#0f172a;--sub:#475569;--muted:#64748b;--border:#e2e8f0;--accent:#0f766e;--blue:#2563eb;--amber:#b45309}
+*{box-sizing:border-box}
+body{margin:0;padding:20px 24px 48px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text",sans-serif;font-size:14px;line-height:1.6}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
+h1{font-size:19px;margin:0;color:#0f172a}
+.controls{display:flex;align-items:center;gap:14px;font-size:13px;color:var(--sub)}
+.controls label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+.btn{padding:5px 11px;border-radius:7px;border:1px solid var(--border);background:#fff;color:var(--ink);cursor:pointer;font-size:12.5px}
+.btn:hover{background:#f1f5f9}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:18px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.kpi .lbl{font-size:11.5px;color:var(--muted)}
+.kpi .val{font-size:18px;font-weight:700;color:#0f172a;margin-top:2px;font-family:ui-monospace,Menlo,monospace}
+.kpi .hint{font-size:11.5px;color:var(--sub);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:16px;align-items:start}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px}
+.panel h2{font-size:15px;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center}
+.feed{display:flex;flex-direction:column;gap:10px}
+.item{border:1px solid var(--border);border-left:4px solid #94a3b8;border-radius:8px;padding:10px 13px;background:#fcfdff}
+.item.vlm{border-left-color:var(--accent);background:#f0fdfa}
+.item.chat{border-left-color:var(--blue);background:#eff6ff}
+.item.graph{border-left-color:#6366f1;background:#eef2ff}
+.item.privacy{border-left-color:#e11d48;background:#fff1f2}
+.item .top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-bottom:5px}
+.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;background:#e2e8f0;color:#334155}
+.pill.vlm{background:#ccfbf1;color:#0f766e}
+.pill.chat{background:#dbeafe;color:#1d4ed8}
+.pill.done{background:#dcfce7;color:#15803d}
+.item .body{font-size:13.5px;color:var(--ink);white-space:pre-wrap}
+.cap{border:1px solid var(--border);border-radius:9px;padding:11px 13px;margin-bottom:10px;background:#fafafa}
+.cap .ctitle{font-weight:700;font-size:14px;display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px}
+.cap .cdraft{font-size:13px;color:var(--ink);margin-bottom:6px}
+.cap .cnext{font-size:12.5px;color:var(--accent);background:#f0fdfa;padding:6px 9px;border-radius:6px}
+.chat-msg{padding:8px 11px;border-radius:9px;margin-bottom:8px;font-size:13px}
+.chat-msg.user{background:#eff6ff;border:1px solid #bfdbfe}
+.chat-msg.assistant{background:#f8fafc;border:1px solid var(--border)}
+details{margin-top:6px;font-size:11.5px;color:var(--muted)}
+pre{margin:6px 0 0;padding:8px;background:#0f172a;color:#e2e8f0;border-radius:6px;overflow:auto;max-height:180px;font-size:11px}
+.empty{color:var(--muted);font-size:13px;padding:18px 0;text-align:center}
 </style></head><body>
-<h1>CoDesk Developer Trace Console (Backend Only)</h1>
-<div class="bar" id="bar">Loading...</div>
-<div id="list"></div>
+<header>
+  <h1>🐾 CoDesk 后台实时观察与交互面板</h1>
+  <div class="controls">
+    <label><input type="checkbox" id="showLow"/> 显示底层跳帧（L0/L1）</label>
+    <label><input type="checkbox" id="autoRefresh" checked/> 自动刷新 (2.5s)</label>
+    <button class="btn" id="refreshBtn">立即刷新</button>
+  </div>
+</header>
+<div class="kpis" id="kpis"></div>
+<div class="grid">
+  <div class="panel">
+    <h2><span>实时看图与交互时间轴</span><span id="feedCount" class="pill">0 条</span></h2>
+    <div class="feed" id="feed"></div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:16px">
+    <div class="panel">
+      <h2><span>当前工作停点胶囊</span><span id="capCount" class="pill">0 条</span></h2>
+      <div id="caps"></div>
+    </div>
+    <div class="panel">
+      <h2><span>快聊交互记录</span><span id="chatCount" class="pill">0 条</span></h2>
+      <div id="chats"></div>
+    </div>
+    <div class="panel">
+      <h2><span>已沉淀 Skills</span><span id="skillCount" class="pill">0 个</span></h2>
+      <div id="skills"></div>
+    </div>
+  </div>
+</div>
 <script>
+const token = new URLSearchParams(location.search).get('token') || '';
+const headers = {'X-CoDesk-Token': token};
+const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const fmtMMSS = sec => { const n = Math.max(0, Math.floor(sec||0)); return String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0'); };
+
 async function load(){
-  const s = await fetch('/api/state', {headers:{'X-CoDesk-Token':new URLSearchParams(location.search).get('token')||''}}).then(r=>r.json());
-  document.getElementById('bar').textContent =
-    `status=${s.session_status} | active=${Math.round(s.active_sec||0)}s | mode=${s.capture_mode} | pet=${s.pet_state} | capsules=${(s.capsules||[]).length} | traces=${(s.traces||[]).length}`;
-  const list = (s.traces||[]).slice(-60).reverse();
-  document.getElementById('list').innerHTML = list.map(t =>
-    `<div class="row"><div class="meta">${t.clock||''} · <b>${t.kind}</b> ${t.duration_ms!=null?`(${Math.round(t.duration_ms)}ms)`:''}</div>`+
-    `<div>${t.title||''} — ${t.summary||''}</div>`+
-    `<pre>${JSON.stringify(t.payload||{}, null, 2)}</pre></div>`
-  ).join('') || '<div style="color:#64748b">No traces yet. Start a session from the CoDesk desktop pet.</div>';
+  if (document.querySelector('details[open]') || (window.getSelection && window.getSelection().toString())) return;
+  const [s, u, sk] = await Promise.all([
+    fetch('/api/state', {headers}).then(r=>r.json()).catch(()=>({})),
+    fetch('/api/usage', {headers}).then(r=>r.json()).catch(()=>({})),
+    fetch('/api/skills', {headers}).then(r=>r.json()).catch(()=>({skills:[],count:0})),
+  ]);
+  const vg = s.visual_gate || {};
+  document.getElementById('kpis').innerHTML = [
+    {lbl:'当前会话状态', val: s.session_status || 'idle', hint: '目标：' + (s.daily_goal || '未设置') + ' · ' + fmtMMSS(s.active_sec)},
+    {lbl:'L2 多模态看图', val: `${vg.l2_vlm_calls||0} 次`, hint: `L0 静屏跳过 ${vg.l0_skipped||0} 帧 · 省流 ${Math.round((vg.vlm_save_ratio||0)*100)}%`},
+    {lbl:'今日模型消耗', val: `¥${Number(u.total_cost_cny||0).toFixed(4)}`, hint: `今日调用 ${u.total_calls||0} 次 · 平均 ${Math.round(u.avg_latency_ms||0)}ms`},
+    {lbl:'胶囊 / Skills', val: `${(s.capsules||[]).length} / ${sk.count||0}`, hint: `桌宠状态：${s.pet_state||'IDLE'}`},
+  ].map(k=>`<div class="kpi"><div class="lbl">${esc(k.lbl)}</div><div class="val">${esc(k.val)}</div><div class="hint">${esc(k.hint)}</div></div>`).join('');
+
+  const showLow = document.getElementById('showLow').checked;
+  const traces = (s.traces||[]).slice().reverse().filter(t => {
+    if (showLow) return true;
+    const title = t.title || '';
+    if (t.kind === 'SENSING' && !title.includes('L2 视觉模型看图')) return false;
+    if (t.kind === 'PRIVACY' && (t.summary||'').includes('硬删除 0 帧')) return false;
+    if (t.kind === 'COGNITIVE_GAP' || t.kind === 'DIFF') return false;
+    return true;
+  });
+  document.getElementById('feedCount').textContent = `${traces.length} 条`;
+  document.getElementById('feed').innerHTML = traces.slice(0, 40).map(t => {
+    const isVlm = (t.title||'').includes('L2 视觉模型看图');
+    const cls = isVlm ? 'vlm' : (t.kind === 'CHAT' ? 'chat' : (t.kind === 'GRAPH' || t.kind === 'STRATEGY' ? 'graph' : (t.kind === 'PRIVACY' ? 'privacy' : '')));
+    const pillCls = isVlm ? 'vlm' : (t.kind === 'CHAT' ? 'chat' : '');
+    const mainText = (isVlm && t.payload && t.payload.visual_summary) ? t.payload.visual_summary : (t.summary || '');
+    return `<div class="item ${cls}">
+      <div class="top">
+        <span><span class="pill ${pillCls}">${esc(isVlm ? 'VLM 看图' : t.kind)}</span> <b>${esc(t.title||'')}</b></span>
+        <span>${esc(t.clock||'')} ${t.duration_ms!=null ? '· ' + Math.round(t.duration_ms) + 'ms' : ''}</span>
+      </div>
+      <div class="body">${esc(mainText)}</div>
+      <details><summary>原始参数</summary><pre>${esc(JSON.stringify(t.payload||{}, null, 2))}</pre></details>
+    </div>`;
+  }).join('') || '<div class="empty">暂无高价值视觉或交互记录。打开桌宠点「开始看屏」后，每次 VLM 看图与对话过程会实时出现在这里。</div>';
+
+  const caps = s.capsules || [];
+  document.getElementById('capCount').textContent = `${caps.length} 条`;
+  document.getElementById('caps').innerHTML = caps.map(c => `
+    <div class="cap">
+      <div class="ctitle"><span>${esc(c.title||'未命名停点')}</span><span class="pill ${c.status==='confirmed'?'done':''}">${esc(c.status||'draft')}</span></div>
+      <div class="cdraft">${esc(c.confirmed_stop_point || c.inferred_draft || '')}</div>
+      ${c.next_step ? `<div class="cnext">下一步：${esc(c.next_step)}</div>` : ''}
+    </div>
+  `).join('') || '<div class="empty">暂无停点胶囊</div>';
+
+  const chats = s.chat_history || [];
+  document.getElementById('chatCount').textContent = `${chats.length} 条`;
+  document.getElementById('chats').innerHTML = chats.slice(-10).map(m =>
+    `<div class="chat-msg ${m.role==='user'?'user':'assistant'}"><b>${m.role==='user'?'我':'CoDesk'}：</b>${esc(m.text||m.content||'')}</div>`
+  ).join('') || '<div class="empty">暂无快聊记录</div>';
+
+  const skills = sk.skills || [];
+  document.getElementById('skillCount').textContent = `${skills.length} 个`;
+  document.getElementById('skills').innerHTML = skills.map(x =>
+    `<div class="cap"><div class="ctitle"><span>${esc(x.skill_id||x.path)}</span><span class="pill done">Skill</span></div><div class="cdraft">${esc((x.preview||'').slice(0,220))}</div></div>`
+  ).join('') || '<div class="empty">确认过有效排错或工作流卡片后会自动沉淀到这里</div>';
 }
-load(); setInterval(load, 2000);
+
+document.getElementById('refreshBtn').onclick = load;
+document.getElementById('showLow').onchange = load;
+load();
+setInterval(() => { if (document.getElementById('autoRefresh').checked) load(); }, 2500);
 </script></body></html>"""
 
 

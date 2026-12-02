@@ -343,16 +343,21 @@ class AgentHarness:
                         kind="SENSING",
                         title=f"L2 视觉模型看图 [{resolved_app}]",
                         summary=(
-                            f"reason={gate_decision.reason}, diff={diff_res.diff_score:.3f} -> "
-                            + ("已返回" if summary else "无返回/已降级")
+                            f"{event.visual_summary}"
+                            if summary
+                            else f"reason={gate_decision.reason}, diff={diff_res.diff_score:.3f} -> 无返回/已降级"
                         ),
                         duration_ms=v_ms,
                         payload={
                             "session_id": session_id,
                             "event_id": event.event_id,
+                            "app_hint": resolved_app,
+                            "window_title": resolved_title,
                             "tier": "L2_VLM",
                             "reason": gate_decision.reason,
+                            "diff_score": round(diff_res.diff_score, 4),
                             "vlm_ok": bool(summary),
+                            "visual_summary": event.visual_summary if summary else "",
                         },
                     )
 
