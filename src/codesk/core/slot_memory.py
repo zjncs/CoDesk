@@ -94,6 +94,7 @@ class SlotMemoryRouter:
         summary: str = "",
         pinned: bool = False,
         now_ts: float | None = None,
+        capsule_id: str | None = None,
     ) -> tuple[MemorySlot, str]:
         """Match an existing active/paused slot or create a new one (zero-LLM fast path).
 
@@ -102,6 +103,7 @@ class SlotMemoryRouter:
         dom = domain if domain in VALID_DOMAINS else "topics"
         ts = now_ts if now_ts is not None else time.time()
         stamp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        marker_line = f"<!-- capsule:{capsule_id} -->\n" if capsule_id else ""
         slots = self._load_slots(dom)
 
         q_kw = _keywords(f"{title} {summary}")
@@ -130,7 +132,7 @@ class SlotMemoryRouter:
                 matched.pinned = True
             md_path = self._slot_md_path(dom, matched.slot_id)
             existing = md_path.read_text(encoding="utf-8") if md_path.is_file() else f"# {matched.title}\n"
-            entry = f"\n## {stamp}\n{content.strip()}\n"
+            entry = f"\n## {stamp}\n{marker_line}{content.strip()}\n"
             md_path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
             self._save_slots(dom, slots)
             return matched, "appended"
@@ -150,11 +152,54 @@ class SlotMemoryRouter:
         slots.append(new_slot)
         md_path = self._slot_md_path(dom, slot_id)
         md_path.write_text(
-            f"# {new_slot.title}\n\n> Domain: `{dom}` · Created: {stamp}\n\n## {stamp}\n{content.strip()}\n",
+            f"# {new_slot.title}\n\n> Domain: `{dom}` · Created: {stamp}\n\n## {stamp}\n{marker_line}{content.strip()}\n",
             encoding="utf-8",
         )
         self._save_slots(dom, slots)
         return new_slot, "created"
+
+    def remove_capsule(self, capsule_id: str) -> int:
+        """Purge all slot Markdown entries and slot summaries linked to ``capsule_id``."""
+        marker = f"<!-- capsule:{capsule_id} -->"
+        removed_sections = 0
+        for dom in VALID_DOMAINS:
+            slots = self._load_slots(dom)
+            kept_slots: list[MemorySlot] = []
+            changed = False
+            for s in slots:
+                md_path = self.root / dom / s.slot_id / "main.md"
+                if not md_path.is_file():
+                    kept_slots.append(s)
+                    continue
+                text = md_path.read_text(encoding="utf-8")
+                if marker not in text:
+                    kept_slots.append(s)
+                    continue
+                changed = True
+                sections = re.split(r"(?=\n## )", text)
+                kept_secs = [sec for sec in sections if marker not in sec]
+                removed_sections += len(sections) - len(kept_secs)
+                entry_secs = [sec for sec in kept_secs if sec.lstrip().startswith("## ")]
+                if not entry_secs:
+                    md_path.unlink(missing_ok=True)
+                    try:
+                        md_path.parent.rmdir()
+                    except OSError:
+                        pass
+                    continue
+                md_path.write_text("".join(kept_secs).rstrip() + "\n", encoding="utf-8")
+                s.entry_count = len(entry_secs)
+                # Recompute summary from the latest remaining entry so purged text does not linger in metadata
+                last_lines = [
+                    ln.strip()
+                    for ln in entry_secs[-1].splitlines()
+                    if ln.strip() and not ln.strip().startswith("## ") and not ln.strip().startswith("<!-- ")
+                ]
+                s.summary = (" ".join(last_lines))[:160]
+                kept_slots.append(s)
+            if changed:
+                self._save_slots(dom, kept_slots)
+        return removed_sections
 
     def audit_lifecycle(
         self,

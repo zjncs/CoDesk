@@ -79,6 +79,52 @@
       100% { opacity: 0; transform: translate(8px, -16px) scale(1.1); }
     }
 
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+    @keyframes popBadge {
+      0% { transform: scale(0.92); }
+      50% { transform: scale(1.06); }
+      100% { transform: scale(1); }
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-top: -6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.84);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+      pointer-events: none;
+      transition: border-color 0.25s ease, color 0.25s ease;
+    }
+    .status-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+    body.state-COMPANION_QUIET .status-pill { border-color: rgba(52, 211, 153, 0.55); color: #d1fae5; }
+    body.state-COMPANION_QUIET .status-pill .dot { background: #34d399; animation: pulseDot 1.6s ease-in-out infinite; }
+    body.state-NOTING_DIFF .status-pill { border-color: rgba(56, 189, 248, 0.7); color: #e0f2fe; animation: popBadge 0.45s ease; }
+    body.state-NOTING_DIFF .status-pill .dot { background: #38bdf8; }
+    body.state-UNKNOWN_REST .status-pill { border-color: rgba(251, 191, 36, 0.65); color: #fef3c7; }
+    body.state-UNKNOWN_REST .status-pill .dot { background: #fbbf24; }
+    body.state-SPEAKING_CUE .status-pill { border-color: rgba(167, 139, 250, 0.7); color: #ede9fe; }
+    body.state-SPEAKING_CUE .status-pill .dot { background: #a78bfa; animation: pulseDot 1.2s ease-in-out infinite; }
+    body.state-CELEBRATE .status-pill { border-color: rgba(244, 114, 182, 0.7); color: #fce7f3; animation: popBadge 0.45s ease; }
+    body.state-CELEBRATE .status-pill .dot { background: #f472b6; }
+
     #petBodyGroup { transform-origin: 70px 108px; animation: breathe 3.4s ease-in-out infinite; }
     body.state-NOTING_DIFF #rightPaw { transform-origin: 96px 108px; animation: writePaw 0.55s ease-in-out infinite; }
     .zzz { opacity: 0; font-weight: 700; fill: #93c5fd; font-size: 13px; }
@@ -167,6 +213,7 @@
         <text class="zzz zzz2" x="116" y="30">Z</text>
       </svg>
     </div>
+    <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusPillText">待机</span></div>
   </div>
   <script src="pet.js"></script>
 </body>

@@ -76,6 +76,7 @@ class MemoryCurator:
                     content=body,
                     summary=(cap.confirmed_stop_point or cap.inferred_draft or cap.title)[:140],
                     pinned=(cap.status == "confirmed"),
+                    capsule_id=cap.capsule_id,
                 )
                 consolidated += 1
                 slots_updated += 1

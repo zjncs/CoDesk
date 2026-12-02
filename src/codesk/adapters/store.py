@@ -280,6 +280,31 @@ class CoDeskStore:
                 return None
             return ThreeTierCapsule.from_dict(json.loads(row["payload_json"]))
 
+    def delete_capsule(self, capsule_id: str) -> bool:
+        """Hard-delete a capsule row from SQLite so no text or evidence thumbnails remain."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM capsules WHERE capsule_id = ?",
+                (capsule_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_traces_for_capsules(self, capsule_ids: list[str]) -> int:
+        """Remove trace rows whose payload references any hard-deleted capsule_id."""
+        if not capsule_ids:
+            return 0
+        with self._lock:
+            removed = 0
+            for cid in capsule_ids:
+                cur = self._conn.execute(
+                    "DELETE FROM traces WHERE payload_json LIKE ? OR summary LIKE ?",
+                    (f"%{cid}%", f"%{cid}%"),
+                )
+                removed += cur.rowcount
+            self._conn.commit()
+            return removed
+
     def list_capsules(self, session_id: str | None = None) -> list[ThreeTierCapsule]:
         with self._lock:
             if session_id is not None:

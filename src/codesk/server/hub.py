@@ -650,6 +650,24 @@ class CoDeskHub:
         self.broadcaster.publish("state", snapshot)
         return goal
 
+    def _purge_capsule_memory(self, capsule_ids: list[str]) -> None:
+        """Purge deleted/redacted capsules from topics, stop-point slots, and regenerate daily report."""
+        for cid in capsule_ids:
+            try:
+                self.memory_vault.remove_capsule_from_topics(cid)
+            except Exception:
+                pass
+            try:
+                self.slot_router.remove_capsule(cid)
+            except Exception:
+                pass
+        if capsule_ids:
+            try:
+                report = self.daily_kb.generate_daily_report()
+                self.memory_vault.write_daily_report(report)
+            except Exception:
+                pass
+
     def confirm_capsule(
         self,
         capsule_id: str,
@@ -686,10 +704,7 @@ class CoDeskHub:
             elif norm_action == "delete":
                 self._pet_state = PetState.COMPANION_QUIET
                 self._cue_text = "已删去该条卡片并同步清理记忆"
-                try:
-                    self.memory_vault.remove_capsule_from_topics(cap.capsule_id)
-                except Exception:
-                    pass
+                self._purge_capsule_memory([cap.capsule_id])
             cap_dict = serialize_capsule_for_api(cap)
             snapshot = self.get_state()
 
@@ -741,13 +756,14 @@ class CoDeskHub:
                 s_sec = 0.0
                 e_sec = ref_end + 1.0
 
+            before_ids = {c.capsule_id for c in self.store.list_capsules(session_id=sid)}
             receipt = self.harness.redact_session_segment(
                 sid, s_sec, e_sec, reason=reason
             )
-            # Clean any deleted capsules out of Markdown vault as well
-            for cap in self.store.list_capsules(session_id=sid):
-                if cap.status == "deleted":
-                    self.memory_vault.remove_capsule_from_topics(cap.capsule_id)
+            after_ids = {c.capsule_id for c in self.store.list_capsules(session_id=sid)}
+            purged_ids = sorted(before_ids - after_ids)
+            # Clean purged capsules out of Markdown topics, stop-point slots, and daily report
+            self._purge_capsule_memory(purged_ids)
             snapshot = self.get_state()
 
         self.broadcaster.publish("state", snapshot)
@@ -958,16 +974,42 @@ class CoDeskHub:
             return self.slot_router.audit_lifecycle()
 
     def get_resumption_snapshot(self) -> dict[str, Any]:
-        """Return latest goal, confirmed/draft stop-point, evidence, and next step for instant resumption."""
+        """Return latest goal and project-scoped stop-point, evidence, and next step for instant resumption."""
         with self._lock:
-            all_caps = [c for c in self.store.list_capsules() if c.status != "deleted"]
-            preferred = [c for c in all_caps if c.status in {"confirmed", "edited"}] or all_caps
-            latest = preferred[0] if preferred else None
+            sessions = self.store.list_sessions(limit=200)
             goals = self.daily_kb.list_goals()
             latest_goal = goals[-1].to_dict() if goals else None
+            target_goal = (
+                self._goal_title
+                or (latest_goal["title"] if latest_goal else "")
+                or (sessions[0]["goal_title"] if sessions else "")
+            ).strip()
+
+            all_caps = [c for c in self.store.list_capsules() if c.status != "deleted"]
+            if target_goal:
+                norm_goal = target_goal.lower()
+                matching_sids = {
+                    s["session_id"]
+                    for s in sessions
+                    if (s.get("goal_title") or "").strip().lower() == norm_goal
+                }
+                if self._session_id and (self._goal_title or "").strip().lower() == norm_goal:
+                    matching_sids.add(self._session_id)
+                scoped_caps = [c for c in all_caps if c.session_id in matching_sids]
+            elif self._session_id:
+                scoped_caps = [c for c in all_caps if c.session_id == self._session_id]
+            elif sessions:
+                latest_sid = sessions[0]["session_id"]
+                scoped_caps = [c for c in all_caps if c.session_id == latest_sid]
+            else:
+                scoped_caps = all_caps
+
+            preferred = [c for c in scoped_caps if c.status in {"confirmed", "edited"}] or scoped_caps
+            latest = preferred[0] if preferred else None
             return {
-                "has_resumption": latest is not None or latest_goal is not None,
-                "goal": latest_goal["title"] if latest_goal else self._goal_title,
+                "has_resumption": latest is not None or bool(target_goal),
+                "goal": target_goal,
+                "session_id": latest.session_id if latest is not None else self._session_id,
                 "stop_point": (
                     (latest.confirmed_stop_point or latest.inferred_draft or latest.title)
                     if latest is not None

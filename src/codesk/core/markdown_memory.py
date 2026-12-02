@@ -89,7 +89,11 @@ class MarkdownMemoryVault:
             kept = [sec for sec in sections if marker not in sec]
             if len(kept) < len(sections):
                 removed += len(sections) - len(kept)
-                path.write_text("".join(kept).rstrip() + "\n", encoding="utf-8")
+                remaining_text = "".join(kept).rstrip()
+                if "\n## " not in remaining_text and not remaining_text.startswith("## "):
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_text(remaining_text + "\n", encoding="utf-8")
         return removed
 
     def list_files(self) -> list[dict[str, Any]]:

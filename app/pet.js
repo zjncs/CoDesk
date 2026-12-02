@@ -1,6 +1,7 @@
 const hitbox = document.getElementById("petHitbox");
 const bubble = document.getElementById("bubble");
 const statusGem = document.getElementById("statusGem");
+const statusPillText = document.getElementById("statusPillText");
 const pupilL = document.getElementById("pupilL");
 const pupilR = document.getElementById("pupilR");
 const eyesOpen = document.getElementById("eyesOpen");
@@ -15,7 +16,19 @@ const GEM_COLORS = {
   CELEBRATE: "#f472b6",
 };
 
+const STATE_LABELS = {
+  IDLE: "待机",
+  COMPANION_QUIET: "正在采集",
+  NOTING_DIFF: "已记下",
+  UNKNOWN_REST: "已暂停",
+  SPEAKING_CUE: "待确认",
+  CELEBRATE: "已确认",
+};
+
 let bubbleTimer = null;
+let noteResetTimer = null;
+let pendingDraftCount = 0;
+let sessionStatus = "idle";
 let dragging = false;
 let moved = false;
 let lastScreenX = 0;
@@ -29,14 +42,37 @@ function showBubble(text, durationMs = 5500) {
   bubbleTimer = setTimeout(() => bubble.classList.remove("show"), durationMs);
 }
 
-function setPetState(stateName, cueText) {
+function setPetState(stateName, cueText, badgeOverride) {
   const s = stateName || "IDLE";
   document.body.className = `state-${s}`;
   statusGem.setAttribute("fill", GEM_COLORS[s] || GEM_COLORS.IDLE);
   const sleeping = s === "UNKNOWN_REST";
   eyesOpen.style.display = sleeping ? "none" : "block";
   eyesClosed.style.display = sleeping ? "block" : "none";
+  if (statusPillText) {
+    let label = badgeOverride || STATE_LABELS[s] || "待机";
+    if (!badgeOverride && s === "COMPANION_QUIET" && pendingDraftCount > 0) {
+      label = `正在采集 · ${pendingDraftCount}待确认`;
+    } else if (!badgeOverride && s === "IDLE" && pendingDraftCount > 0) {
+      label = `${pendingDraftCount}条待确认`;
+    }
+    statusPillText.textContent = label;
+  }
   if (cueText) showBubble(cueText);
+}
+
+function applyHubState(st) {
+  if (!st) return;
+  sessionStatus = st.session_status || st.status || "idle";
+  const caps = Array.isArray(st.capsules) ? st.capsules : [];
+  pendingDraftCount = caps.filter((c) => c.status === "draft").length;
+  let derivedState = st.pet_state || "IDLE";
+  if (sessionStatus === "paused") {
+    derivedState = "UNKNOWN_REST";
+  } else if (sessionStatus === "active" && derivedState === "IDLE") {
+    derivedState = "COMPANION_QUIET";
+  }
+  setPetState(derivedState);
 }
 
 // Click-through everywhere except the pet body
@@ -102,7 +138,16 @@ async function connectBackend() {
 
   fetch(`${baseUrl}/api/state`)
     .then((r) => r.json())
-    .then((st) => setPetState(st.pet_state, st.running ? "正在安静陪伴中" : "点我打开 CoDesk"))
+    .then((st) => {
+      applyHubState(st);
+      if (st.session_status === "active") {
+        showBubble("正在采集 · 随时可点我查看");
+      } else if (st.session_status === "paused") {
+        showBubble("已暂停采集");
+      } else {
+        showBubble("点我打开 CoDesk");
+      }
+    })
     .catch(() => {});
 
   function openWS() {
@@ -113,11 +158,19 @@ async function connectBackend() {
         if (msg.type === "pet_state" && msg.data) {
           setPetState(msg.data.pet_state, msg.data.cue);
         } else if (msg.type === "state" && msg.data) {
-          setPetState(msg.data.pet_state);
+          applyHubState(msg.data);
         } else if (msg.type === "cue" && msg.data?.text) {
           setPetState("SPEAKING_CUE", msg.data.text);
         } else if (msg.type === "capsule" && msg.data) {
-          setPetState("NOTING_DIFF", `刚记下：${(msg.data.title || "新要点").slice(0, 18)}`);
+          if (msg.data.status === "deleted") {
+            setPetState(sessionStatus === "active" ? "COMPANION_QUIET" : "IDLE", "已删去卡片", "已清理");
+          } else {
+            setPetState("NOTING_DIFF", `已记下：${(msg.data.title || "新停点").slice(0, 18)}`, "已记下");
+            if (noteResetTimer) clearTimeout(noteResetTimer);
+            noteResetTimer = setTimeout(() => {
+              if (sessionStatus === "active") setPetState("COMPANION_QUIET");
+            }, 4200);
+          }
         }
       } catch (_) {}
     };

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import sqlite3
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -135,3 +136,140 @@ def test_privacy_redact_cascades_to_capsules_and_markdown_and_resumption(tmp_pat
     assert resump["has_resumption"] is True
     assert resump["stop_point"] == "已跑通三应用切换测试"
     assert resump["next_step"] == "打 macOS dmg 安装包"
+
+
+def test_resumption_does_not_leak_across_projects_or_restart(tmp_path: Path) -> None:
+    """Confirming Project A then creating Project B must never pair B's goal with A's stop-point."""
+    db_path = tmp_path / "codesk.db"
+    mem_dir = tmp_path / "memory"
+    settings_path = tmp_path / "settings.json"
+    clock = [3000.0]
+
+    hub1 = CoDeskHub(
+        db_path=db_path,
+        offline_capture=True,
+        settings_path=settings_path,
+        memory_dir=mem_dir,
+        time_fn=lambda: clock[0],
+    )
+    client1 = TestClient(create_app(hub1))
+
+    # Project A: ingest, end, and confirm stop-point
+    client1.post("/api/session/start", json={"goal": "Project A", "capture_mode": "pixel_plus_ax"})
+    hub1.ingest_frame(
+        CapturedFrame(timestamp_ms=3000_000, active_sec=8.0, image_bytes=_fake_jpg((20, 60, 100), "ProjA"), width=320, height=180),
+        injected_ocr="Project A API router refactoring",
+        app_hint="Code",
+        window_title="router.py",
+    )
+    clock[0] = 3040.0
+    end_a = client1.post("/api/session/end").json()
+    cap_a_id = end_a["capsules"][0]["id"]
+    client1.post(
+        f"/api/capsule/{cap_a_id}/confirm",
+        json={"action": "edit", "confirmed_stop_point": "Project A 路由重构停点", "next_step": "补齐 Project A 单测"},
+    )
+    r_a = client1.get("/api/resumption").json()
+    assert r_a["goal"] == "Project A"
+    assert r_a["stop_point"] == "Project A 路由重构停点"
+    assert r_a["capsule_id"] == cap_a_id
+
+    # Project B: brand new project with no capsules yet -> must NOT inherit Project A's stop-point!
+    clock[0] = 3100.0
+    client1.post("/api/session/start", json={"goal": "Project B", "capture_mode": "pixel_plus_ax"})
+    r_b = client1.get("/api/resumption").json()
+    assert r_b["goal"] == "Project B"
+    assert r_b["stop_point"] == ""
+    assert r_b["next_step"] == ""
+    assert r_b["capsule_id"] is None
+    hub1.store.close()
+
+    # Restart backend on same SQLite DB -> Project B still must not leak Project A
+    hub2 = CoDeskHub(
+        db_path=db_path,
+        offline_capture=True,
+        settings_path=settings_path,
+        memory_dir=mem_dir,
+        time_fn=lambda: clock[0],
+    )
+    client2 = TestClient(create_app(hub2))
+    r_b_restarted = client2.get("/api/resumption").json()
+    assert r_b_restarted["goal"] == "Project B"
+    assert r_b_restarted["stop_point"] == ""
+    assert r_b_restarted["capsule_id"] is None
+
+    # Switching back to Project A restores Project A's exact stop-point
+    client2.post("/api/session/start", json={"goal": "Project A", "capture_mode": "pixel_plus_ax"})
+    r_a_back = client2.get("/api/resumption").json()
+    assert r_a_back["goal"] == "Project A"
+    assert r_a_back["stop_point"] == "Project A 路由重构停点"
+    assert r_a_back["capsule_id"] == cap_a_id
+    hub2.store.close()
+
+
+def test_privacy_purge_removes_sqlite_daily_and_slot_memory(tmp_path: Path) -> None:
+    """Deleting/redacting a confirmed capsule must purge SQLite body/evidence, daily report, topics, and slot memory."""
+    db_path = tmp_path / "codesk.db"
+    mem_dir = tmp_path / "memory"
+    settings_path = tmp_path / "settings.json"
+    clock = [4000.0]
+
+    hub = CoDeskHub(
+        db_path=db_path,
+        offline_capture=True,
+        settings_path=settings_path,
+        memory_dir=mem_dir,
+        time_fn=lambda: clock[0],
+    )
+    client = TestClient(create_app(hub))
+
+    secret_body = "SECRET_SYNTHETIC_BODY_9918"
+    secret_next = "SECRET_SYNTHETIC_NEXT_9918"
+
+    client.post("/api/session/start", json={"goal": "隐私彻底清除验证", "capture_mode": "pixel_plus_ax", "strategy": "work_stoppoint"})
+    hub.ingest_frame(
+        CapturedFrame(timestamp_ms=4000_000, active_sec=12.0, image_bytes=_fake_jpg((90, 20, 20), "SecretFrame"), width=320, height=180),
+        injected_ocr=f"Private doc containing {secret_body}",
+        app_hint="Google Chrome",
+        window_title="Private Portal",
+    )
+    clock[0] = 4060.0
+    end_res = client.post("/api/session/end").json()
+    sid = end_res["session_id"]
+    cap_id = end_res["capsules"][0]["id"]
+
+    # Confirm the capsule so it gets persisted into SQLite, daily/*.md, topics/*.md, and stop_points/*/main.md + _slots/*.json
+    r_conf = client.post(
+        f"/api/capsule/{cap_id}/confirm",
+        json={"action": "edit", "confirmed_stop_point": secret_body, "next_step": secret_next},
+    )
+    assert r_conf.status_code == 200
+
+    # Sanity check: secret_body exists in memory files before redaction
+    pre_texts = [p.read_text(encoding="utf-8") for p in mem_dir.rglob("*") if p.is_file()]
+    assert any(secret_body in txt for txt in pre_texts)
+
+    # Now redact [0, 30] -> must hard-delete capsule from SQLite + purge daily, topics, and stop_points slot files
+    r_red = client.post("/api/privacy/redact", json={"session_id": sid, "start_sec": 0.0, "end_sec": 30.0})
+    assert r_red.status_code == 200
+
+    # 1. Verify SQLite has ZERO rows for cap_id and zero mentions of secret_body in capsules/traces
+    conn = sqlite3.connect(str(db_path))
+    cap_rows = conn.execute("SELECT payload_json FROM capsules WHERE capsule_id = ?", (cap_id,)).fetchall()
+    assert cap_rows == []
+    all_cap_payloads = [r[0] for r in conn.execute("SELECT payload_json FROM capsules").fetchall()]
+    assert all(secret_body not in p and secret_next not in p for p in all_cap_payloads)
+    trace_rows = conn.execute("SELECT kind, payload_json FROM traces").fetchall()
+    assert all(secret_body not in p and secret_next not in p for _, p in trace_rows)
+    assert all(cap_id not in p for k, p in trace_rows if k != "PRIVACY")
+    conn.close()
+
+    # 2. Verify NO Markdown or JSON file under memory_dir still contains secret_body or secret_next
+    for p in mem_dir.rglob("*"):
+        if p.is_file():
+            content = p.read_text(encoding="utf-8")
+            assert secret_body not in content, f"Leaked secret_body in {p}"
+            assert secret_next not in content, f"Leaked secret_next in {p}"
+            assert f"<!-- capsule:{cap_id} -->" not in content, f"Leaked capsule marker in {p}"
+
+    hub.store.close()

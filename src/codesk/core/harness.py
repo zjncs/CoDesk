@@ -475,12 +475,19 @@ class AgentHarness:
 
         if norm_action == "delete":
             cap.status = "deleted"
+            cap.observed_facts = []
+            cap.evidence_slices = []
+            cap.inferred_draft = ""
+            cap.confirmed_stop_point = ""
+            cap.next_step = ""
+            self.store.delete_capsule(cap.capsule_id)
+            self.store.delete_traces_for_capsules([cap.capsule_id])
         elif norm_action == "edit":
             cap.status = "edited"
+            self.store.save_capsule(cap)
         else:
             cap.status = "confirmed"
-
-        self.store.save_capsule(cap)
+            self.store.save_capsule(cap)
 
         updated_entries = self.cognitive_gap.record_feedback(
             cap.concepts,
@@ -533,19 +540,24 @@ class AgentHarness:
         self._session_events[session_id] = kept
         self.store.save_redaction_receipt(receipt)
 
-        # Also delete any already-generated capsules whose evidence slices fall in [start_sec, end_sec]
+        # Hard-delete any already-generated capsules whose evidence slices fall in [start_sec, end_sec]
         purged_capsule_ids: list[str] = []
         for cap in self.store.list_capsules(session_id=session_id):
-            if cap.status == "deleted":
-                continue
-            in_range = any(
-                start_sec <= float(sl.active_sec) <= end_sec
-                for sl in cap.evidence_slices
+            in_range = (
+                any(
+                    start_sec <= float(sl.active_sec) <= end_sec
+                    for sl in cap.evidence_slices
+                )
+                if cap.evidence_slices
+                else (not kept)
             )
             if in_range:
-                cap.status = "deleted"
-                self.store.save_capsule(cap)
+                self.store.delete_capsule(cap.capsule_id)
                 purged_capsule_ids.append(cap.capsule_id)
+        if purged_capsule_ids:
+            self.store.delete_traces_for_capsules(purged_capsule_ids)
+        # Drop cached in-memory graph so redacted frames/nodes cannot leak into chat/resumption
+        self._session_graphs.pop(session_id, None)
 
         self._emit_trace(
             session_id=session_id,
