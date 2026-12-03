@@ -8,7 +8,6 @@ let curState = {
   capture_mode: "pixel_plus_ax",
   daily_goal: "",
   chat_history: [],
-  experiment_condition: "goal_and_materials",
   materials: { goal_title: "", whitelisted: [], candidates: [], dismissed: [] },
 };
 let syncedActiveSec = 0;
@@ -231,7 +230,7 @@ el("materialForm").onsubmit = async (e) => {
   }
 };
 
-// -- Today's Branching Trajectory --
+// -- Recent Activity --
 function renderTrajectoryStageCard(stageObj) {
   const nodes = Array.isArray(stageObj.nodes) ? stageObj.nodes : [];
   return `
@@ -241,8 +240,8 @@ function renderTrajectoryStageCard(stageObj) {
         ${nodes
           .map(
             (n) => `
-          <button type="button" class="traj-node-btn" data-traj-event="${esc(n.event_id)}" title="${esc(n.summary || n.window_title)}">
-            <span class="traj-node-text">${esc(n.clock)} · ${esc(n.window_title || n.app_hint || "画面")}</span>
+          <button type="button" class="traj-node-btn" data-traj-event="${esc(n.event_id)}" ${n.has_screenshot ? "" : "disabled"} title="${esc(n.summary || n.window_title)}">
+            <span class="traj-node-text">${esc(n.clock)} · ${esc(n.window_title || "屏幕画面")}</span>
             ${n.has_screenshot ? `<span>🖼</span>` : ""}
           </button>`
           )
@@ -254,23 +253,21 @@ function renderTrajectoryStageCard(stageObj) {
 async function openTrajectory() {
   el("workspaceMain").classList.add("hidden");
   el("trajectoryPane").classList.remove("hidden");
-  const data = await apiFetch("/api/trajectory").then((r) => r.json()).catch(() => ({ steps: [] }));
-  const steps = Array.isArray(data.steps) ? data.steps : [];
+
   const box = el("trajectoryFlow");
-  if (!steps.length) {
-    box.innerHTML = `<div class="empty-line">开启看屏后，这里会按「看课件 → 查例题 / 写练习 → 整理笔记」展开今日轨迹，点节点可回到对应画面。</div>`;
+  box.innerHTML = '<div class="empty-line">正在加载轨迹…</div>';
+  const data = await apiFetch("/api/trajectory")
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  if (!data) {
+    box.innerHTML = '<div class="empty-line">暂时无法加载轨迹，请重试。</div>';
     return;
   }
-  const parts = [];
-  steps.forEach((step, idx) => {
-    if (idx > 0) parts.push(`<div class="traj-arrow">↓</div>`);
-    if (step.type === "branch" && Array.isArray(step.branches)) {
-      parts.push(`<div class="traj-branches">${step.branches.map(renderTrajectoryStageCard).join("")}</div>`);
-    } else {
-      parts.push(renderTrajectoryStageCard(step));
-    }
-  });
-  box.innerHTML = parts.join("");
+  if (!data.steps?.length) {
+    box.innerHTML = '<div class="empty-line">暂无记录。开启看屏后，这里会显示实际记录的画面。</div>';
+    return;
+  }
+  box.innerHTML = data.steps.map(renderTrajectoryStageCard).join("");
 }
 
 el("openTrajectoryBtn").onclick = () => openTrajectory();
@@ -330,7 +327,7 @@ function renderMarkdownPreview(md) {
 function renderNotesList() {
   const list = el("notesList");
   if (!notesItems.length) {
-    list.innerHTML = `<li class="empty-line">还没有 Markdown 笔记。点击上方「整理本节课」，CoDesk 会从本轮画面挑出关键截图与要点生成可带走的笔记。</li>`;
+    list.innerHTML = `<li class="empty-line">还没有 Markdown 笔记。点击上方「整理本轮笔记」，Lara Pet 会从本轮画面挑出关键截图与要点生成可带走的笔记。</li>`;
     return;
   }
   list.innerHTML = notesItems
@@ -452,10 +449,6 @@ el("notePreview").addEventListener("click", (e) => {
 function renderChat() {
   const box = el("chatStream");
   const chats = curState.chat_history || [];
-  if (!chats.length) {
-    box.innerHTML = `<div class="msg assistant">直接问眼下这件事吧，比如「刚才那页 PPT 的 95% 是什么意思？」，回答会附上对应的来源画面。</div>`;
-    return;
-  }
   box.innerHTML = chats
     .map((m) => {
       const isUser = m.role === "user";
@@ -489,7 +482,7 @@ async function sendChat(text) {
     await apiFetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: clean, condition: curState.experiment_condition }),
+      body: JSON.stringify({ text: clean, condition: "goal_and_materials" }),
     });
     const st = await apiFetch("/api/state").then((r) => r.json());
     applyState(st);
@@ -509,10 +502,6 @@ el("chatInput").addEventListener("keydown", (e) => {
     e.preventDefault();
     sendChat(el("chatInput").value);
   }
-});
-el("quickPrompts").addEventListener("click", (e) => {
-  const p = e.target.getAttribute("data-prompt");
-  if (p) sendChat(p);
 });
 
 // -- Tab 4: Settings & Advanced --
@@ -591,51 +580,6 @@ el("settingsForm").onsubmit = async (e) => {
   refreshSettings();
 };
 
-function renderCondition(cond) {
-  const resolved = cond === "screen_only" ? "screen_only" : "goal_and_materials";
-  document.querySelectorAll("#conditionToggle .ab-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.cond === resolved);
-  });
-}
-
-el("conditionToggle").addEventListener("click", async (e) => {
-  const btn = e.target.closest(".ab-btn");
-  if (!btn) return;
-  const res = await apiFetch("/api/experiment/condition", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ condition: btn.dataset.cond }),
-  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  if (res?.experiment_condition) {
-    curState.experiment_condition = res.experiment_condition;
-    renderCondition(res.experiment_condition);
-  }
-});
-
-async function refreshDebugRuns() {
-  const data = await apiFetch("/api/debug/runs?limit=15").then((r) => r.json()).catch(() => ({ items: [] }));
-  const items = Array.isArray(data.items) ? data.items : [];
-  const box = el("debugRunsList");
-  if (!items.length) {
-    box.innerHTML = `<div class="setting-sub">暂无调试记录</div>`;
-    return;
-  }
-  box.innerHTML = items
-    .map(
-      (r) => `
-      <div class="debug-item">
-        <div><strong>${esc(r.clock)}</strong> · ${r.experiment_condition === "screen_only" ? "仅看屏" : "目标+材料"} · ${esc(r.prompt_version)}</div>
-        <div>问：${esc((r.user_question || "").slice(0, 48))}</div>
-      </div>`
-    )
-    .join("");
-}
-el("refreshDebugBtn").onclick = () => refreshDebugRuns();
-el("clearDebugBtn").onclick = async () => {
-  await apiFetch("/api/debug/runs", { method: "DELETE" });
-  refreshDebugRuns();
-};
-
 // -- Goal Submit & Bottom 4-Tab Nav --
 el("goalForm").onsubmit = async (e) => {
   e.preventDefault();
@@ -661,10 +605,7 @@ document.querySelectorAll(".nav-tab").forEach((btn) => {
     el(`view-${target}`).classList.add("active");
     if (target === "workspace") refreshMaterials();
     if (target === "knowledge") refreshNotes();
-    if (target === "settings") {
-      refreshSettings();
-      refreshDebugRuns();
-    }
+    if (target === "settings") refreshSettings();
   };
 });
 
@@ -693,7 +634,6 @@ function applyState(st) {
     el("goalInput").value = goalStr;
   }
 
-  renderCondition(st.experiment_condition || "goal_and_materials");
   if (st.materials) renderMaterials(st.materials);
   renderChat();
 }

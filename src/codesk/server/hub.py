@@ -950,7 +950,7 @@ class CoDeskHub:
         """Surface newly opened apps/windows as optional candidates—never block or judge as distracted."""
         app = (getattr(event, "app_hint", "") or "").strip()
         win = (getattr(event, "window_title", "") or "").strip()
-        if not app or app.lower() in {"desktop", "codesk", "electron", "finder"}:
+        if not app or app.lower() in {"desktop", "codesk", "lara pet", "electron", "finder"}:
             return None
         resolved_goal = self._active_goal_key()
         existing = self.store.list_materials(resolved_goal, include_screenshot=False)
@@ -1136,86 +1136,17 @@ class CoDeskHub:
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in scored[:limit]]
 
-    # -- Branching Today Trajectory & Illustrated Portable Markdown Notes --
-
-    @staticmethod
-    def _classify_activity_stage(app_hint: str, window_title: str) -> str:
-        low = f"{app_hint} {window_title}".lower()
-        if any(k in low for k in ("keynote", "powerpoint", "slides", "preview", "pdf", "讲义", "课件", "ppt")):
-            return "看课件"
-        if any(k in low for k in ("safari", "chrome", "arc", "firefox", "edge", "例题", "公式", "wiki", "arxiv")):
-            return "查例题"
-        if any(k in low for k in ("code", "cursor", "pycharm", "terminal", "iterm", "xcode", "jupyter", "rstudio", "练习", "作业")):
-            return "写练习"
-        if any(k in low for k in ("notion", "obsidian", "notes", "typora", "word", "pages", "笔记", "markdown")):
-            return "整理笔记"
-        return (app_hint or "桌面窗口").strip()
+    # -- Recent Activity & Illustrated Portable Markdown Notes --
 
     def get_trajectory(self, *, session_id: str | None = None) -> dict[str, Any]:
-        """Build a compact branching trajectory ('看课件 → 查例题 / 写练习 → 整理笔记') with clickable frame nodes."""
+        """Group consecutive recorded frames by application, preserving their order."""
         timeline = self.get_timeline(session_id=session_id, limit=60)
-        if not timeline:
-            return {"goal_title": self._goal_title, "steps": [], "total_events": 0}
-
-        # Collapse consecutive events in the same stage into runs
-        runs: list[dict[str, Any]] = []
-        for ev in timeline:
-            stage = self._classify_activity_stage(ev.get("app_hint", ""), ev.get("window_title", ""))
-            node = {
-                "event_id": ev["event_id"],
-                "clock": ev["clock"],
-                "app_hint": ev.get("app_hint", ""),
-                "window_title": ev.get("window_title", ""),
-                "summary": ev.get("summary", ""),
-                "has_screenshot": ev.get("has_screenshot", False),
-            }
-            if runs and runs[-1]["stage"] == stage:
-                runs[-1]["nodes"].append(node)
-                runs[-1]["end_clock"] = ev["clock"]
-            else:
-                runs.append({
-                    "stage": stage,
-                    "start_clock": ev["clock"],
-                    "end_clock": ev["clock"],
-                    "nodes": [node],
-                })
-
-        # Merge alternating pairs (A -> B -> A) into a parallel branch step (A / B)
         steps: list[dict[str, Any]] = []
-        i = 0
-        while i < len(runs):
-            if (
-                i + 2 < len(runs)
-                and runs[i]["stage"] == runs[i + 2]["stage"]
-                and runs[i]["stage"] != runs[i + 1]["stage"]
-            ):
-                stage_a = runs[i]["stage"]
-                stage_b = runs[i + 1]["stage"]
-                nodes_a = list(runs[i]["nodes"]) + list(runs[i + 2]["nodes"])
-                nodes_b = list(runs[i + 1]["nodes"])
-                j = i + 3
-                while j < len(runs) and runs[j]["stage"] in {stage_a, stage_b}:
-                    if runs[j]["stage"] == stage_a:
-                        nodes_a.extend(runs[j]["nodes"])
-                    else:
-                        nodes_b.extend(runs[j]["nodes"])
-                    j += 1
-                steps.append({
-                    "type": "branch",
-                    "branches": [
-                        {"stage": stage_a, "nodes": nodes_a[-4:]},
-                        {"stage": stage_b, "nodes": nodes_b[-4:]},
-                    ],
-                })
-                i = j
-            else:
-                steps.append({
-                    "type": "step",
-                    "stage": runs[i]["stage"],
-                    "nodes": runs[i]["nodes"][-4:],
-                })
-                i += 1
-
+        for event in timeline:
+            app = (event["app_hint"] or "").strip() or "屏幕画面"
+            if not steps or steps[-1]["stage"] != app:
+                steps.append({"type": "step", "stage": app, "nodes": []})
+            steps[-1]["nodes"].append(event)
         return {
             "goal_title": self._goal_title,
             "steps": steps,
@@ -1258,7 +1189,7 @@ class CoDeskHub:
     ) -> dict[str, Any]:
         """Pick useful captured frames from the session and build a portable illustrated Markdown note."""
         with self._lock:
-            title = (goal_title or self._goal_title or f"课堂笔记_{date.today().isoformat()}").strip()
+            title = (goal_title or self._goal_title or f"屏幕笔记_{date.today().isoformat()}").strip()
             slug = self._safe_note_slug(title)
             notes_dir = self._notes_dir()
             assets_dir = notes_dir / "assets"
@@ -1289,7 +1220,7 @@ class CoDeskHub:
                 f"# {title}",
                 "",
                 f"- **日期**：{date.today().isoformat()}",
-                f"- **来源**：CoDesk 本轮采集整理（共摘录 {len(selected)} 张关键画面）",
+                f"- **来源**：Lara Pet 本轮采集整理（共摘录 {len(selected)} 张关键画面）",
                 "",
             ]
 

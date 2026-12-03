@@ -92,7 +92,7 @@ async function ensureBackendRunning() {
     return true;
   }
   if (health === "stale") {
-    dialog.showErrorBox("CoDesk", "已有旧版引擎在运行。请先退出旧版 CoDesk。");
+    dialog.showErrorBox("Lara Pet", "已有旧版引擎在运行。请先退出旧版 Lara Pet。");
     return false;
   }
   const py = resolvePython();
@@ -145,7 +145,7 @@ async function ensureBackendRunning() {
   if (app.isPackaged) {
     dialog.showMessageBox({
       type: "warning",
-      title: "CoDesk 本地引擎未能启动",
+      title: "Lara Pet 本地引擎未能启动",
       message: "未能连接到本地 Python 引擎（127.0.0.1:8895）",
       detail:
         `使用的 Python: ${py}\n` +
@@ -293,7 +293,7 @@ function buildContextMenu() {
         togglePanel(true);
       }
     } },
-    { label: "退出 CoDesk", click: () => app.quit() },
+    { label: "退出 Lara Pet", click: () => app.quit() },
   ];
   if (process.env.CODESK_DEBUG === "1") {
     items.splice(3, 0, { label: "开发者日志", click: () => shell.openExternal(`${BACKEND_URL}/debug?token=${APP_TOKEN}`) });
@@ -304,8 +304,8 @@ function buildContextMenu() {
 function setupTray() {
   const emptyIcon = nativeImage.createEmpty();
   tray = new Tray(emptyIcon);
-  tray.setTitle("🐾 CoDesk");
-  tray.setToolTip("CoDesk 桌面陪伴桌宠");
+  tray.setTitle("🐾 Lara Pet");
+  tray.setToolTip("Lara Pet 桌面陪伴桌宠");
   tray.setContextMenu(buildContextMenu());
   tray.on("click", () => togglePanel());
 }
@@ -427,7 +427,7 @@ ipcMain.handle("codesk:open-notes-folder", () => {
 });
 ipcMain.handle("codesk:activate-app", (event, appName) => {
   if (!panelWin || event.sender !== panelWin.webContents) {
-    throw new Error("只能从 CoDesk 气泡切换应用");
+    throw new Error("只能从 Lara Pet 气泡切换应用");
   }
   const clean = typeof appName === "string" ? appName.trim() : "";
   if (!clean || clean.length > 120 || /[\0\r\n]/.test(clean)) {
@@ -445,7 +445,7 @@ ipcMain.handle("codesk:set-pet-visible", (_event, visible) => {
 });
 ipcMain.handle("codesk:open-material-link", (event, value) => {
   if (!panelWin || event.sender !== panelWin.webContents) {
-    throw new Error("只能从 CoDesk 工作区打开材料");
+    throw new Error("只能从 Lara Pet 工作区打开材料");
   }
   if (typeof value !== "string" || value.length > 4096) throw new Error("链接无效");
   const url = new URL(value);
